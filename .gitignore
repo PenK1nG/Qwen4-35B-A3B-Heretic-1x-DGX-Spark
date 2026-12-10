@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+*.gguf
+*.safetensors
+*.bin
+.DS_Store

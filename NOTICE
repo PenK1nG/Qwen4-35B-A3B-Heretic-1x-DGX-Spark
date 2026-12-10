@@ -1,0 +1,16 @@
+Qwen4-35B-A3B-Heretic-1x-DGX-Spark
+Copyright 2026 PenK1nG
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository contains scripts, settings and measurements only. It contains no model weights and no engine code.
+The scripts download the following, each under its own license:
+
+- Qwen4-35B-A3B by the Qwen team, Alibaba Cloud (Apache-2.0)
+- OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2, the Heretic edit of it
+- RadixArk/Qwen4-35B-A3B-NVFP4 and RadixArk/Qwen4-35B-A3B-Dflash2 (from ModelScope, or Hugging Face)
+- Hibana (github.com/sharar-project/hibana, fork github.com/prestonlogan/hibana), Apache-2.0
+
+config/hibana.env is adapted from the settings of github.com/prestonlogan/Qwen4-35B-Single-DGX-Spark.
+tools/sample_code.py is a small downloader written for this deployment, used as input for the edit benchmark.
+data/heretic-delta.json lists which tensors and experts the Heretic edit changes, with checksums.
