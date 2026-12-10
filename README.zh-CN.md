@@ -4,12 +4,13 @@
 
 在一台 NVIDIA DGX Spark 上以 OpenAI 兼容接口提供
 [Qwen4-35B-A3B-Uncensored-Heretic-v2](https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2)：
-**生成 120–500 token/s**（4 个测试题目平均 228），**prefill 约 5000–6000 token/s**，支持工具调用和思考。
+**单路生成约 91–277 token/s**（4 个测试题目平均 142），**128 路并发总计约 1,000 token/s**，**prefill 约 6,000 token/s**，
+支持工具调用和思考。默认配置[不为速度牺牲精度](#精度)。
 
 - **引擎：** [Hibana](https://github.com/sharar-project/hibana)（针对 GB10 写的 CUDA 内核），固定使用
   [prestonlogan 的分支](https://github.com/prestonlogan/hibana) 的某个提交。
 - **投机解码：** RadixArk 的 DFlash2 草稿模型（每步最多 12 个 token），加 n-gram 草稿。
-- **权重：** NVFP4。在你的 Spark 上现场把 Heretic 的改动写进
+- **权重：** NVFP4 检查点（默认把主干以 FP8 运行）。在你的 Spark 上现场把 Heretic 的改动写进
   [RadixArk/Qwen4-35B-A3B-NVFP4](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4)，基础权重从
   **ModelScope** 下载（[Hugging Face 为备选](#基础权重的来源)，未验证）；Heretic 改动过的约 4.4 GB 从它在
   Hugging Face 上 70 GB 的 BF16 仓库里按需读取。
@@ -19,33 +20,82 @@
 
 ## 性能
 
-单台 Spark，单个请求。生成速度单位 token/s，`temperature` 0，每题 700 token（[`tools/bench.py`](tools/bench.py)）：
+单台 Spark，默认配置（[`config/hibana.env`](config/hibana.env)）：精度测试中与检查点本身的精度无法区分，见[精度](#精度)。
 
-| 题目 | llama.cpp（GGUF Q4_K_XL，MTP + n-gram） | **Hibana，NVFP4（本仓库脚本）** |
-| --- | --- | --- |
-| 写代码 | 85 | **161** |
-| 改文件里的名字（大部分是复述输入） | 180 | **501** |
-| 英文短文 | 79 | **121** |
-| 中文长回答 | 79 | **128** |
-| 平均 | 106 | **228** |
+**单个请求**，生成速度 token/s，`temperature` 0，每题 700 token（[`tools/bench.py`](tools/bench.py)）：
 
-平均值被“改名字”那题拉高了，那是投机解码最有利的情形，而且各次测试波动较大（450–530）；用本仓库脚本从零重建后两轮平均
-为 214 和 236。1500 token、按整个请求的墙钟时间算：`temperature` 0 时代码 166 / 中文 131–132，`temperature` 0.7 时
-139–156 / 110–121。
+| 题目 | llama.cpp（GGUF Q4_K_XL） | **Hibana 默认配置** | Hibana [速度档](#速度档)（有精度损失） |
+| --- | --- | --- | --- |
+| 写代码 | 85 | **112** | 161 |
+| 改文件里的名字（大部分是复述输入） | 180 | **267–277** | 501 |
+| 英文短文 | 79 | **96** | 121 |
+| 中文长回答 | 79 | **91** | 128 |
+| 平均 | 106 | **142** | 228 |
 
-| 冷启动 prefill，prompt token 数 | 2,042 | 7,564 | 29,873 | 101,406 |
+1500 token、按整个请求的墙钟时间算（默认配置）：`temperature` 0 时代码 109 / 中文 91，`temperature` 0.7 时 112 / 93。
+**普通中英文长回答的单路速度略低于 100 token/s。**
+
+**并发**，默认配置，每个请求生成 400 token（[`tools/concurrency.py`](tools/concurrency.py)）：
+
+| 同时请求数 | 1 | 4 | 8 | 16 | 32 | 64 | 128 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 总吞吐 token/s | 92 | 233 | 301 | 469 | 638 | 798 | **1,034** |
+| 每路中位数 token/s | 94 | 63 | 45 | 34 | 23 | 14 | 9 |
+
+起草深度按批量分档是关键：64 路时，每步 7 个草稿只有 512 token/s，3 个是约 800。
+
+| 冷启动 prefill，prompt token 数 | 2,791 | 9,999 | 37,588 | 113,994 |
 | --- | --- | --- | --- | --- |
-| 首 token 时间 | 0.41 s | 1.23 s | 5.0 s | 17.4 s |
-| token/s | 4,966 | 6,174 | 5,978 | 5,817 |
+| 首 token 时间 | 0.47 s | 1.61 s | 5.9 s | 19.0 s |
+| token/s | 5,974 | 6,219 | 6,332 | 6,001 |
 
-llama.cpp 的 prefill 在 `llama-bench` 里约 2700 token/s（ubatch 2048）。启动后的第一个长 prompt 会慢一次
-（8006 token 用了 6.1 秒）。全部原始数据、llama.cpp 参数扫描和 3 bit 测速见 [docs/results.md](docs/results.md)。
+全部原始数据见 [docs/results.md](docs/results.md)。
+
+## 精度
+
+参照是本仓库转换出的检查点按原样运行（BF16 主干、NVFP4 专家、专家完整路由）。让每个配置在引擎自带的 28 个固定提示词上
+贪心生成各 256 token，再把生成出的 token 交给参照模型逐个打分：
+
+| 配置 | 与参照首选一致 | NLL（越低越好） |
+| --- | --- | --- |
+| 参照自身（打分路径与生成路径舍入不同，所以不是 100%） | 92.12% | 0.243 |
+| **默认**：FP8 主干、完整路由 | **92.21%** | **0.249** |
+| FP8 主干、裁剪专家 | 90.35% | 0.283 |
+| NVFP4 主干、完整路由 | 88.22% | 0.354 |
+| 速度档：NVFP4 主干、裁剪专家 | 88.46% | 0.354 |
+
+两点要注意：参照**不是**原始的 BF16 Heretic 模型，专家本身的 4 bit 量化误差不在这项比较里；这只是下一 token 分布的比较，
+不是题库评测。投机解码用精确验收，只影响速度。
+
+### 速度档
+
+NVFP4 主干加专家裁剪：单路快 25–90%，代价是上表最后一行。先 `./scripts/stop.sh`，然后：
+
+```bash
+HIBANA_CONFIG_FILE=$PWD/config/hibana-speed.env ./scripts/start.sh
+```
+
+它最多同时处理 4 个请求；本仓库没有测过它在大批量下的表现。
+
+## 离硬件极限还有多远
+
+在 Spark 上实测：GPU 内存带宽 253 GB/s；矩阵乘峰值 BF16 81、NVFP4×NVFP4 328 TFLOPS。
+
+| | 实测 | 估算的上限 | 瓶颈 |
+| --- | --- | --- | --- |
+| 单路生成，不投机 | 61 token/s | 86（每步读 2.93 GB） | 内存带宽 |
+| 64 路生成，不投机 | 560 token/s | 约 900（每步读约 18 GB，几乎全部专家） | 内存带宽 |
+| prefill | 约 6,000 token/s | 1.4 万以上（每 token 约 5.6 GFLOP，按 BF16 峰值算） | 引擎开销 |
+
+生成离带宽上限约 60–70%，投机解码让单路超过不投机的上限。prefill 差距最大：8,192 token 的 prefill 里矩阵乘只占约
+30%，其余是超连接的合并与归一化（18%）、稀疏注意力（15%）、专家的分发与回收（13%）、DeltaNet 的归一化与卷积等（11%）。
+要接近上限得改写引擎内核，本仓库没有做。
 
 ## 硬件与环境要求
 
 - **一台 DGX Spark**（或其他 128 GB 统一内存的 GB10 机器），DGX OS，CUDA 13 位于 `/usr/local/cuda`
   （实测环境：驱动 580.178.04，Python 3.12）。
-- **机器上不要有别的大任务。** 加载后服务占约 65 GB 显存，CPU 和 GPU 共用同一块内存。
+- **机器上不要有别的大任务。** 默认配置满并发时服务占约 87 GiB 显存（`HIBANA_MAX_BATCH=64` 约 71，4 约 62），CPU 和 GPU 共用同一块内存。
 - **磁盘：** `~/qwen4-spark` 下约 80 GB（基础权重 47 GB，改写出的分片 15 GB，改动张量 5 GB，虚拟环境和内核）。
 - **下载量：** 基础权重约 47 GB，改动张量约 4.4 GB，草稿模型约 0.8 GB，Python 包数 GB。
 - 需要 `git`、带 `venv` 的 `python3`，能访问 ModelScope、Hugging Face 和 GitHub（可用镜像，见[常见问题](#常见问题)）。
@@ -159,7 +209,10 @@ BASE_SOURCE=huggingface ./scripts/download.sh
 | `HIBANA_HOST_FLOOR_GIB` | 10 | 留给系统其他部分的内存 |
 | `HIBANA_SPEC` | 12 | 每步最长草稿 |
 | `HIBANA_VISION` | 0 | 图片输入关闭，未试过 |
-| `HIBANA_MAX_BATCH` | 4（默认） | 同时处理的请求数；**小于 3 时无法启动** |
+| `HIBANA_MAX_BATCH` | 128（引擎上限） | 同时处理的请求数；调小可省内存；**小于 3 时无法启动** |
+| `HIBANA_SPEC_DEPTHS` | `1:12,2:7,4:3,…:3` | 各批量下每步验证的草稿数 |
+| `HIBANA_FLASHNEXT_TRUNK` | `fp8` | `nvfp4` 更快但有精度损失，`bf16` 即参照 |
+| `HIBANA_MOE_KEEP`、`HIBANA_MOE_BUDGET` | 0、0 | 0 表示不裁剪专家 |
 
 ## 简单路线：llama.cpp
 
@@ -187,8 +240,8 @@ BASE_SOURCE=huggingface ./scripts/download.sh
   Spark 连不上 GitHub），默认的联网安装没有跑过。`fetch_modelscope.py` 对磁盘上已有的基础权重分片做了校验、只实际
   下载了小文件（大分片是更早时从 ModelScope 下的）。`llamacpp/serve.sh` 用的是实测参数，但脚本本身没有按提交版本运行过。
 - 长时间运行的稳定性。Hibana 还是早期（alpha）软件。
-- 多请求并发：以上数字全部是单请求。
-- 模型质量：没有对 NVFP4 版做困惑度或榜单评测，只做了精确改写测试、工具调用和上面的量化器对比。
+- 模型质量：没有做榜单评测，做了的是[精度](#精度)里的对比、精确改写测试、工具调用和量化器对比。
+- 默认配置是在现有安装上实测的；本仓库脚本的从零复现是用速度档做的。
 - 图片输入。
 - **3 bit 专家层。** Hibana 支持 3 bit 专家副本，试测快 15–40%，但用的是**原版**模型的专家，缺了一部分 Heretic
   改动。本仓库脚本没有启用它。

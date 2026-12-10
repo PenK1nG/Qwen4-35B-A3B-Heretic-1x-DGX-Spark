@@ -39,7 +39,7 @@ Engine switches on top of the best row did not help:
 
 A second chat turn on a 5,443-token conversation reprocessed 22 tokens (prompt cache works).
 
-## Hibana, NVFP4 trunk and experts (what the scripts serve)
+## Hibana, NVFP4 trunk and experts (the speed profile)
 
 | Run | mean | code | edit | prose | zh |
 | --- | --- | --- | --- | --- | --- |
@@ -65,7 +65,7 @@ The first long prompt after a start is slower once (an 8,006-token one took 6.1 
 
 ### Rebuilt from scratch with these scripts
 
-A new directory on the same Spark; the converted checkpoint was byte-identical.
+A new directory on the same Spark, speed profile; the converted checkpoint was byte-identical.
 
 | Run | mean | code | edit | prose | zh |
 | --- | --- | --- | --- | --- | --- |
@@ -76,6 +76,67 @@ In that session `tools/verify.py` gave, over 1,500 tokens: temperature 0 code 16
 155.7, zh 110.3; the rename reply matched a plain rename line for line; the tool call was correct; cold prefill
 4,834 (2,042 tokens), 6,258 (7,562), 6,153 (29,872) and 5,845 (101,406) tokens/s. Kernel prebuild took about 5.5
 minutes with 9 jobs, the first start about 8 minutes.
+
+## Hibana, default configuration (FP8 trunk, full routing, up to 128 requests)
+
+Single request: `tools/bench.py` means 143.8 and 141.6 (code 111.5/112.4, edit 277.2/266.6, prose 95.7/95.7, zh
+90.7/91.6). `tools/verify.py`, 1,500 tokens: temperature 0 code 109.0, zh 90.9; temperature 0.7 code 111.5, zh 93.0;
+exact edit 305 tok/s with no differing line; tool call correct.
+
+Concurrency (`tools/concurrency.py 1 4 8 16 32 64 128`):
+
+| Requests | 1 | 4 | 8 | 16 | 32 | 64 | 128 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| total tok/s | 92.5 | 232.8 | 301.4 | 468.6 | 637.6 | 798.4 | 1,034.3 |
+| each, median | 93.6 | 63.2 | 45.3 | 34.3 | 22.6 | 14.3 | 9.1 |
+| first token, s | 0.06 | 0.08 | 0.94 | 0.50 | 0.37 | 0.55 | 1.03 |
+
+Long prompts at once (all succeeded, no low-memory event): 16 totalling 96,709 tokens in 17.2 s, 64 totalling 162,862 in
+30.3 s, 128 totalling 159,365 in 29.4 s.
+
+The speed profile as first served (up to 4 requests, the rest queued): 1 / 2 / 4 / 8 requests gave 133 / 172 / 218 /
+237 tok/s on the same prompts.
+
+### Draft depth by batch size (FP8 trunk, full routing)
+
+| Drafts verified a step | 7 | 4 | 3 | 2 | 0 |
+| --- | --- | --- | --- | --- | --- |
+| 16 requests | 355 | 477 | 471 | | 278 |
+| 64 requests | 512 | 801 | 797 | 806 | 438 (560 with `HIBANA_SPEC=0`) |
+| 128 requests | | | 1,041 | 1,058 | 550 |
+
+Other drafting settings at one request, 28 prompts x 256 tokens (101.6 tok/s as configured): fixed depth
+(`HIBANA_SPEC_STEP_COST=0`) 80.6; step cost 0.14 98.0; 7 or 15 drafts the same as 12 (the adaptive depth decides); no
+prompt lookup the same on these prompts. The MTP head starts only with prompt lookup off: 1 / 16 / 128 requests gave 98 /
+481 / 1,083 tok/s, close to DFlash2, which keeps the fast file edits.
+
+## Accuracy against the checkpoint's own precision
+
+Method: README, "Accuracy". About 6,800 generated tokens per row.
+
+| Generating configuration | reference top-1 share | NLL | tok/s (this test) | tok/round |
+| --- | --- | --- | --- | --- |
+| BF16 trunk, full routing (the reference) | 92.12% | 0.2426 | 68.7 | 2.44 |
+| FP8 trunk, full routing | 92.21% | 0.2494 | 101.6 | 2.48 |
+| FP8 trunk, budgeted experts | 90.35% | 0.2828 | 105.3 | 2.44 |
+| NVFP4 trunk, full routing | 88.22% | 0.3542 | 126.8 | 2.37 |
+| NVFP4 trunk, budgeted experts | 88.46% | 0.3544 | 137.8 | 2.43 |
+
+Keeping one group of matrices in BF16 inside an NVFP4 trunk (`HIBANA_TRUNK_KEEP_BF16`) recovered little: `lm_head`
+88.56% / 0.342, `linear_attn` 89.34% / 0.328, attention, shared experts and router 88.92% / 0.338.
+
+The engine's own distance gate, which scores prefill forwards (so budgeted selection does not act there): NVFP4 trunk
+against the BF16 trunk gave top-1 agreement 89.22% and KL 0.193; the reference against itself at another chunk size gave
+92.33% and 0.097.
+
+## Hardware limits and where the time goes
+
+Measured: GPU copy 246 GB/s, read 253 GB/s; matrix multiply 81 TFLOPS (BF16), 17.6 (FP32), 328 (NVFP4 x NVFP4,
+CUTLASS). Weight bytes read per decode token: BF16 trunk 5.20 GB, FP8 2.93, NVFP4 2.08.
+
+An 8,192-token prefill (default configuration, 1.20 s of kernel time, GPU 99% busy): matrix multiplies about 30%,
+hyper-connection combine and mean 18%, sparse attention 15%, expert routing, gather and scatter 13%, DeltaNet norms,
+convolution and recurrence 11%.
 
 ## Hibana with 3-bit experts: a speed probe, not a Heretic result
 

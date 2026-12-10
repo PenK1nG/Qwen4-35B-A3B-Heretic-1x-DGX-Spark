@@ -3,13 +3,14 @@
 **English** · [中文](README.zh-CN.md)
 
 Serve [Qwen4-35B-A3B-Uncensored-Heretic-v2](https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2)
-from a single NVIDIA DGX Spark through an OpenAI-compatible API, at **120–500 tok/s decode** (mean 228 on four test
-prompts) and **about 5,000–6,000 tok/s prefill**, with tool calling and thinking.
+from a single NVIDIA DGX Spark through an OpenAI-compatible API, at **91–277 tok/s decode for one request** (mean 142 on
+four test prompts), **about 1,000 tok/s in total across 128 requests** and **about 6,000 tok/s prefill**, with tool
+calling and thinking. The default configuration [does not trade accuracy for speed](#accuracy).
 
 - **Engine:** [Hibana](https://github.com/sharar-project/hibana) (GB10-specific CUDA kernels), the
   [prestonlogan fork](https://github.com/prestonlogan/hibana) at a pinned commit.
 - **Drafting:** RadixArk's DFlash2 draft model (up to 12 tokens a step) plus n-gram drafts.
-- **Weights:** NVFP4, built on your Spark by putting the Heretic edit into
+- **Weights:** an NVFP4 checkpoint (its trunk run in FP8 by default), built on your Spark by putting the Heretic edit into
   [RadixArk/Qwen4-35B-A3B-NVFP4](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4), taken from
   **ModelScope** ([Hugging Face is the alternative](#where-the-base-checkpoint-comes-from), not verified). Only the
   ~4.4 GB of tensors Heretic changed are downloaded from its 70 GB BF16 repository on Hugging Face.
@@ -19,34 +20,89 @@ No model weights are stored in this repository, and nothing needs root.
 
 ## Performance
 
-One Spark, one request at a time. Decode in tok/s, temperature 0, 700 tokens per prompt ([`tools/bench.py`](tools/bench.py)):
+One Spark, default configuration ([`config/hibana.env`](config/hibana.env)): indistinguishable from the checkpoint's own
+precision in the test under [Accuracy](#accuracy).
 
-| Prompt | llama.cpp (GGUF Q4_K_XL, MTP + n-gram) | **Hibana, NVFP4 (these scripts)** |
-| --- | --- | --- |
-| Write code | 85 | **161** |
-| Rename in a file (mostly repeats the input) | 180 | **501** |
-| Essay, English | 79 | **121** |
-| Long answer, Chinese | 79 | **128** |
-| Mean | 106 | **228** |
+**One request**, decode in tok/s, temperature 0, 700 tokens per prompt ([`tools/bench.py`](tools/bench.py)):
 
-The mean is pulled up by the rename prompt, which is the best case for drafting and moves between runs (450–530); a
-rebuild from scratch with these scripts gave means of 214 and 236. Over 1,500 tokens, wall clock for the whole request:
-code 166 / Chinese 131–132 at temperature 0, and 139–156 / 110–121 at temperature 0.7.
+| Prompt | llama.cpp (GGUF Q4_K_XL) | **Hibana, default** | Hibana, [speed profile](#speed-profile) (loses accuracy) |
+| --- | --- | --- | --- |
+| Write code | 85 | **112** | 161 |
+| Rename in a file (mostly repeats the input) | 180 | **267–277** | 501 |
+| Essay, English | 79 | **96** | 121 |
+| Long answer, Chinese | 79 | **91** | 128 |
+| Mean | 106 | **142** | 228 |
 
-| Cold prefill, prompt tokens | 2,042 | 7,564 | 29,873 | 101,406 |
+Over 1,500 tokens, wall clock for the whole request (default): code 109 / Chinese 91 at temperature 0, and 112 / 93 at
+temperature 0.7. **Plain long answers decode slightly below 100 tok/s for a single request.**
+
+**Concurrent requests**, default, 400 tokens each ([`tools/concurrency.py`](tools/concurrency.py)):
+
+| Requests at once | 1 | 4 | 8 | 16 | 32 | 64 | 128 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Total tok/s | 92 | 233 | 301 | 469 | 638 | 798 | **1,034** |
+| Median per request | 94 | 63 | 45 | 34 | 23 | 14 | 9 |
+
+Draft depth by batch size is what matters here: at 64 requests, 7 drafts a step give 512 tok/s and 3 give about 800.
+
+| Cold prefill, prompt tokens | 2,791 | 9,999 | 37,588 | 113,994 |
 | --- | --- | --- | --- | --- |
-| Time to first token | 0.41 s | 1.23 s | 5.0 s | 17.4 s |
-| tok/s | 4,966 | 6,174 | 5,978 | 5,817 |
+| Time to first token | 0.47 s | 1.61 s | 5.9 s | 19.0 s |
+| tok/s | 5,974 | 6,219 | 6,332 | 6,001 |
 
-llama.cpp's prefill was ~2,700 tok/s in `llama-bench` (ubatch 2048). The first long prompt after a start is slower once
-(8,006 tokens took 6.1 s). Every run, the llama.cpp settings sweep and a 3-bit speed probe are in
-[docs/results.md](docs/results.md).
+Every run is in [docs/results.md](docs/results.md).
+
+## Accuracy
+
+The reference is the converted checkpoint run as it is (BF16 trunk, NVFP4 experts, every routed expert evaluated). Each
+configuration greedily generates 256 tokens for each of the engine's 28 frozen prompts, and the reference then scores
+the generated tokens one by one:
+
+| Configuration | Matches the reference's top token | NLL (lower is better) |
+| --- | --- | --- |
+| The reference itself (not 100%: scoring and generation round differently) | 92.12% | 0.243 |
+| **Default**: FP8 trunk, full routing | **92.21%** | **0.249** |
+| FP8 trunk, budgeted experts | 90.35% | 0.283 |
+| NVFP4 trunk, full routing | 88.22% | 0.354 |
+| Speed profile: NVFP4 trunk, budgeted experts | 88.46% | 0.354 |
+
+Two caveats: the reference is **not** the original BF16 Heretic model, so the experts' own 4-bit quantization error is
+outside this comparison; and it compares next-token distributions, not benchmark scores. Speculative decoding uses exact
+acceptance, so drafting changes speed only.
+
+### Speed profile
+
+NVFP4 trunk and budgeted experts: 25-90% faster per request, at the cost in the last row above. Run `./scripts/stop.sh`,
+then:
+
+```bash
+HIBANA_CONFIG_FILE=$PWD/config/hibana-speed.env ./scripts/start.sh
+```
+
+It serves up to 4 requests at once; it has not been measured at large batch sizes here.
+
+## How far from the hardware limits
+
+Measured on the Spark: 253 GB/s of GPU memory bandwidth; matrix multiply peaks of 81 TFLOPS (BF16) and 328 TFLOPS
+(NVFP4 x NVFP4).
+
+| | Measured | Estimated ceiling | Bound by |
+| --- | --- | --- | --- |
+| One request, no drafting | 61 tok/s | 86 (2.93 GB read per step) | memory bandwidth |
+| 64 requests, no drafting | 560 tok/s | about 900 (about 18 GB per step, nearly all experts) | memory bandwidth |
+| Prefill | about 6,000 tok/s | over 14,000 (about 5.6 GFLOP a token, at the BF16 peak) | engine overhead |
+
+Decode runs at 60-70% of the bandwidth ceiling, and drafting lifts a single request above the no-drafting ceiling.
+Prefill has the largest gap: in an 8,192-token prefill matrix multiplies are only about 30% of GPU time; the rest is
+hyper-connection combine and norm (18%), sparse attention (15%), expert gather and scatter (13%), and DeltaNet norms,
+convolution and recurrence (11%). Closing it means rewriting engine kernels, which this repository does not do.
 
 ## Requirements
 
 - **One DGX Spark** (or another GB10 system with 128 GB unified memory), DGX OS with CUDA 13 under `/usr/local/cuda`
   (measured: driver 580.178.04, Python 3.12).
-- **Nothing else large on it.** After loading, the server holds about 65 GB of GPU memory, and CPU and GPU share one pool.
+- **Nothing else large on it.** At full concurrency the default holds about 87 GiB of GPU memory (about 71 with
+  `HIBANA_MAX_BATCH=64`, 62 with 4), and CPU and GPU share one pool.
 - **Disk:** about 80 GB under `~/qwen4-spark` (base checkpoint 47 GB, rewritten shards 15 GB, changed tensors 5 GB,
   venv and kernels).
 - **Downloads:** ~47 GB base, ~4.4 GB changed tensors, ~0.8 GB draft model, a few GB of Python packages.
@@ -165,7 +221,10 @@ Engine settings are in [`config/hibana.env`](config/hibana.env); a variable set 
 | `HIBANA_HOST_FLOOR_GIB` | 10 | memory left to the rest of the system |
 | `HIBANA_SPEC` | 12 | longest draft per step |
 | `HIBANA_VISION` | 0 | image input is off, and has not been tried |
-| `HIBANA_MAX_BATCH` | 4 (default) | requests at once; **below 3 the server cannot start** |
+| `HIBANA_MAX_BATCH` | 128 (the engine's limit) | requests at once; lower it to save memory; **below 3 the server cannot start** |
+| `HIBANA_SPEC_DEPTHS` | `1:12,2:7,4:3,…:3` | draft tokens verified per step at each batch size |
+| `HIBANA_FLASHNEXT_TRUNK` | `fp8` | `nvfp4` is faster and less faithful; `bf16` is the reference |
+| `HIBANA_MOE_KEEP`, `HIBANA_MOE_BUDGET` | 0, 0 | 0: no budgeted expert selection |
 
 ## The simpler route: llama.cpp
 
@@ -194,9 +253,10 @@ Engine settings are in [`config/hibana.env`](config/hibana.env); a variable set 
   `fetch_modelscope.py` checked base shards already on disk and downloaded only the small files; the large shards
   themselves had come from ModelScope earlier. `llamacpp/serve.sh` carries the measured flags but was not run as committed.
 - Long-running stability. Hibana is young (alpha) software.
-- Several requests at once: all numbers are for one.
-- Model quality: no perplexity or benchmark scores for the NVFP4 build. Checked were an exact-edit test, a tool call,
-  and the quantizer comparison above.
+- Model quality: no benchmark scores. Checked were the comparison under [Accuracy](#accuracy), an exact-edit test, a
+  tool call, and the quantizer comparison above.
+- The default configuration was measured on the existing installation; the from-scratch run of these scripts used the
+  speed profile.
 - Image input.
 - **3-bit experts.** Hibana can serve 3-bit expert copies; a probe was 15–40% faster, but with the *original* model's
   experts, so without part of the Heretic edit. These scripts do not set it up.
