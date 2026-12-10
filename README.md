@@ -189,6 +189,10 @@ Engine settings are in [`config/hibana.env`](config/hibana.env); a variable set 
 
 ## Limits: what has not been checked
 
+- **Parts of the install path.** The from-scratch test installed packages from a local wheel cache (`PIP_ARGS`) and
+  cloned Hibana from a git bundle, because that Spark could not reach GitHub; the default online install was not run.
+  `fetch_modelscope.py` checked base shards already on disk and downloaded only the small files; the large shards
+  themselves had come from ModelScope earlier. `llamacpp/serve.sh` carries the measured flags but was not run as committed.
 - Long-running stability. Hibana is young (alpha) software.
 - Several requests at once: all numbers are for one.
 - Model quality: no perplexity or benchmark scores for the NVFP4 build. Checked were an exact-edit test, a tool call,

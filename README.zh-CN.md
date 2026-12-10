@@ -183,6 +183,9 @@ BASE_SOURCE=huggingface ./scripts/download.sh
 
 ## 尚未验证的部分
 
+- **安装链路的一部分。** 从零复现时，Python 包来自本地 wheel 缓存（`PIP_ARGS`），Hibana 从 git bundle 克隆（那台
+  Spark 连不上 GitHub），默认的联网安装没有跑过。`fetch_modelscope.py` 对磁盘上已有的基础权重分片做了校验、只实际
+  下载了小文件（大分片是更早时从 ModelScope 下的）。`llamacpp/serve.sh` 用的是实测参数，但脚本本身没有按提交版本运行过。
 - 长时间运行的稳定性。Hibana 还是早期（alpha）软件。
 - 多请求并发：以上数字全部是单请求。
 - 模型质量：没有对 NVFP4 版做困惑度或榜单评测，只做了精确改写测试、工具调用和上面的量化器对比。
