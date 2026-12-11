@@ -4,8 +4,8 @@
 
 在一台 NVIDIA DGX Spark 上以 OpenAI 兼容接口提供
 [Qwen4-35B-A3B-Uncensored-Heretic-v2](https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2)：
-**单路生成约 91–277 token/s**（4 个测试题目平均 142），**128 路并发总计约 1,000 token/s**，**prefill 约 6,000 token/s**，
-支持工具调用和思考。默认配置[不为速度牺牲精度](#精度)。
+**单路生成约 89–283 token/s**（4 个测试题目平均约 140），**128 路并发总计约 1,000 token/s**，
+**prefill 约 6,500–7,000 token/s**，支持工具调用和思考。默认配置[不为速度牺牲精度](#精度)。
 
 - **引擎：** [Hibana](https://github.com/sharar-project/hibana)（针对 GB10 写的 CUDA 内核），固定使用
   [prestonlogan 的分支](https://github.com/prestonlogan/hibana) 的某个提交。
@@ -20,34 +20,42 @@
 
 ## 性能
 
-单台 Spark，默认配置（[`config/hibana.env`](config/hibana.env)）：精度测试中与检查点本身的精度无法区分，见[精度](#精度)。
+单台 Spark，默认配置（[`config/hibana.env`](config/hibana.env)），引擎打了本仓库的[内核补丁](docs/kernels.md)：
+精度测试中与检查点本身的精度无法区分，见[精度](#精度)。
 
 **单个请求**，生成速度 token/s，`temperature` 0，每题 700 token（[`tools/bench.py`](tools/bench.py)）：
 
 | 题目 | llama.cpp（GGUF Q4_K_XL） | **Hibana 默认配置** | Hibana [速度档](#速度档)（有精度损失） |
 | --- | --- | --- | --- |
-| 写代码 | 85 | **112** | 161 |
-| 改文件里的名字（大部分是复述输入） | 180 | **267–277** | 501 |
-| 英文短文 | 79 | **96** | 121 |
-| 中文长回答 | 79 | **91** | 128 |
-| 平均 | 106 | **142** | 228 |
+| 写代码 | 85 | **105** | 161 |
+| 改文件里的名字（大部分是复述输入） | 180 | **267–283** | 501 |
+| 英文短文 | 79 | **94** | 121 |
+| 中文长回答 | 79 | **89** | 128 |
+| 平均 | 106 | **139–143** | 228 |
 
-1500 token、按整个请求的墙钟时间算（默认配置）：`temperature` 0 时代码 109 / 中文 91，`temperature` 0.7 时 112 / 93。
+速度档一列是在原版引擎上测的。`bench.py` 的读数在不同场次之间会有百分之几的出入，
+[引擎之间只在同一场测试内比较](docs/results.md#hibana-with-the-kernel-changes-default-configuration)。
+
+1500 token、按整个请求的墙钟时间算（默认配置）：`temperature` 0 时代码 110 / 中文 92，`temperature` 0.7 时
+110–121 / 92–93。
 **普通中英文长回答的单路速度略低于 100 token/s。**
 
 **并发**，默认配置，每个请求生成 400 token（[`tools/concurrency.py`](tools/concurrency.py)）：
 
 | 同时请求数 | 1 | 4 | 8 | 16 | 32 | 64 | 128 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 总吞吐 token/s | 92 | 233 | 301 | 469 | 638 | 798 | **1,034** |
-| 每路中位数 token/s | 94 | 63 | 45 | 34 | 23 | 14 | 9 |
+| 总吞吐 token/s | 92 | 238 | 348 | 488 | 640 | 784 | **1,033** |
+| 每路中位数 token/s | 94 | 63 | 47 | 34 | 22 | 14 | 9 |
 
 起草深度按批量分档是关键：64 路时，每步 7 个草稿只有 512 token/s，3 个是约 800。
 
-| 冷启动 prefill，prompt token 数 | 2,791 | 9,999 | 37,588 | 113,994 |
+| 冷启动 prefill，prompt token 数 | 2,045 | 7,564 | 29,873 | 101,408 |
 | --- | --- | --- | --- | --- |
-| 首 token 时间 | 0.47 s | 1.61 s | 5.9 s | 19.0 s |
-| token/s | 5,974 | 6,219 | 6,332 | 6,001 |
+| 首 token 时间 | 0.31 s | 1.07 s | 4.3 s | 15.6 s |
+| token/s | 6,505 | 7,081 | 6,908 | 6,480 |
+| token/s，原版引擎、相同请求 | 6,387 | 6,546 | 6,404 | 6,112 |
+
+均为多次请求的中位数。服务启动后的第一个长提示词可能多花一两秒。
 
 全部原始数据见 [docs/results.md](docs/results.md)。
 
@@ -85,11 +93,12 @@ HIBANA_CONFIG_FILE=$PWD/config/hibana-speed.env ./scripts/start.sh
 | --- | --- | --- | --- |
 | 单路生成，不投机 | 61 token/s | 86（每步读 2.93 GB） | 内存带宽 |
 | 64 路生成，不投机 | 560 token/s | 约 900（每步读约 18 GB，几乎全部专家） | 内存带宽 |
-| prefill | 约 6,000 token/s | 1.4 万以上（每 token 约 5.6 GFLOP，按 BF16 峰值算） | 引擎开销 |
+| prefill | 6,500–7,000 token/s | 1.4 万以上（每 token 约 5.6 GFLOP，按 BF16 峰值算） | 引擎开销 |
 
-生成离带宽上限约 60–70%，投机解码让单路超过不投机的上限。prefill 差距最大：8,192 token 的 prefill 里矩阵乘只占约
-30%，其余是超连接的合并与归一化（18%）、稀疏注意力（15%）、专家的分发与回收（13%）、DeltaNet 的归一化与卷积等（11%）。
-要接近上限得改写引擎内核，本仓库没有做。
+生成离带宽上限约 60–70%，投机解码让单路超过不投机的上限。prefill 差距最大：8,192 token 的 prefill 里矩阵乘约占
+三分之一，其余是超连接的合并与归一化（20%）、专家的分发、激活与合并（15%）、稀疏注意力（11%）、DeltaNet 的归一化与
+卷积等（10%）。[改写其中一部分内核](docs/kernels.md)换来 2–8%。剩下的开销分散在很多内核里，其中几个搬数据的速度已经
+接近内存带宽。
 
 ## 硬件与环境要求
 
@@ -106,7 +115,7 @@ HIBANA_CONFIG_FILE=$PWD/config/hibana-speed.env ./scripts/start.sh
 git clone https://github.com/PenK1nG/Qwen4-35B-A3B-Heretic-1x-DGX-Spark.git
 cd Qwen4-35B-A3B-Heretic-1x-DGX-Spark
 
-./scripts/install.sh           # 固定版本的引擎和依赖
+./scripts/install.sh           # 固定版本的引擎、本仓库的内核补丁和依赖（KERNEL_PATCH=0 用原版引擎）
 ./scripts/download.sh          # 基础权重、草稿模型、Heretic 改动的张量
 ./scripts/convert.sh           # 生成 NVFP4 版 Heretic 权重并核对 SHA-256
 ./scripts/prebuild_kernels.sh  # 在不加载模型时编译 MoE 内核（约 5 分钟）
@@ -146,9 +155,9 @@ ssh -N -L 18080:127.0.0.1:18080 you@your-spark
 
 ## 各步骤做了什么
 
-**`install.sh`** 克隆 Hibana 的 `4073e1f` 提交，按 [`requirements.txt`](requirements.txt)（实测版本）以 `--no-deps`
-安装：torch 2.13 声明需要 `triton==3.7.1`，而 Hibana 固定 3.8.0，依赖解析器会拒绝这组版本。Hibana 编译内核需要
-Python 头文件，系统没有时脚本会免 root 解包。
+**`install.sh`** 克隆 Hibana 的 `4073e1f` 提交，打上本仓库的[内核补丁](docs/kernels.md)（`KERNEL_PATCH=0` 跳过），
+按 [`requirements.txt`](requirements.txt)（实测版本）以 `--no-deps` 安装：torch 2.13 声明需要 `triton==3.7.1`，
+而 Hibana 固定 3.8.0，依赖解析器会拒绝这组版本。Hibana 编译内核需要 Python 头文件，系统没有时脚本会免 root 解包。
 
 **`download.sh`** 从 ModelScope 下载基础权重和草稿模型，按提交号固定版本，并逐文件核对 SHA-256
 （[`data/modelscope.json`](data/modelscope.json)）。再由 [`fetch_heretic.py`](scripts/fetch_heretic.py)
@@ -199,6 +208,7 @@ BASE_SOURCE=huggingface ./scripts/download.sh
 | `HF_ENDPOINT` | `https://huggingface.co` | Hugging Face 镜像（用于下载改动张量） |
 | `PIP_ARGS` | PyTorch cu130 源 | 替换 pip 的附加源，如镜像或 `--no-index --find-links DIR` |
 | `HIBANA_URL` | GitHub 上的分支 | 本地克隆或 git bundle |
+| `KERNEL_PATCH` | `1` | `install.sh` 打上[内核补丁](docs/kernels.md)；`0` 安装原版引擎 |
 | `MAX_JOBS` | 预编译最多 12，启动时 4 | 同时编译数，每个 3–5 GB |
 
 引擎参数在 [`config/hibana.env`](config/hibana.env)，shell 里设置的同名变量优先。
@@ -240,6 +250,7 @@ BASE_SOURCE=huggingface ./scripts/download.sh
   Spark 连不上 GitHub），默认的联网安装没有跑过。`fetch_modelscope.py` 对磁盘上已有的基础权重分片做了校验、只实际
   下载了小文件（大分片是更早时从 ModelScope 下的）。`llamacpp/serve.sh` 用的是实测参数，但脚本本身没有按提交版本运行过。
 - 长时间运行的稳定性。Hibana 还是早期（alpha）软件。
+- 并发时，`temperature` 0 的输出可能在两次启动服务之间不一样（原版引擎同样如此；单个请求可复现）。
 - 模型质量：没有做榜单评测，做了的是[精度](#精度)里的对比、精确改写测试、工具调用和量化器对比。
 - 默认配置是在现有安装上实测的；本仓库脚本的从零复现是用速度档做的。
 - 图片输入。

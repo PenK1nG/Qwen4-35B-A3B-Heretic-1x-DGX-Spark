@@ -110,6 +110,40 @@ Other drafting settings at one request, 28 prompts x 256 tokens (101.6 tok/s as 
 prompt lookup the same on these prompts. The MTP head starts only with prompt lookup off: 1 / 16 / 128 requests gave 98 /
 481 / 1,083 tok/s, close to DFlash2, which keeps the fast file edits.
 
+## Hibana with the kernel changes (default configuration)
+
+The server restarted for each engine and sent the same requests. Prefill is the median of repeated cold prompts in
+tok/s; decode is 1,500 tokens at temperature 0.
+
+| | Stock | Patched |
+| --- | --- | --- |
+| prefill, about 2,000 tokens | 6,387 | 6,505 |
+| prefill, about 7,600 | 6,546 | 7,081 |
+| prefill, about 30,000 | 6,404 | 6,908 |
+| prefill, about 101,000 | 6,112 | 6,480 |
+| decode, code | 109.1 | 110.1 |
+| decode, Chinese | 91.5 | 92.2 |
+| `tools/bench.py` mean, three runs | 141.7, 137.7, 137.7 | 142.8, 138.7, 138.8 |
+| code / edit / prose / zh | 104 / 265–281 / 93 / 88 | 105 / 267–283 / 94 / 89 |
+
+`tools/bench.py` read lower in this session than in the one above (stock code 104 against 112), so compare engines only
+within one table.
+
+Patched engine, `tools/verify.py`: temperature 0 code 110.1, zh 92.0; temperature 0.7 code 120.6, zh 93.1; exact edit
+302 tok/s with no differing line; tool call correct.
+
+Patched engine, concurrency:
+
+| Requests | 1 | 4 | 8 | 16 | 32 | 64 | 128 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| total tok/s | 92.5 | 237.9 | 347.5 | 487.7 | 639.7 | 783.7 | 1,032.8 |
+| each, median | 94.0 | 63.0 | 47.2 | 34.2 | 22.0 | 14.0 | 9.1 |
+| first token, s | 0.08 | 0.12 | 0.18 | 0.19 | 0.35 | 0.58 | 0.99 |
+
+From 8 requests up, decode runs the same kernels as the stock engine; the gaps at 8 and 16 against the table above come
+from that run waiting longer for its first tokens. Long prompts at once (all succeeded): 16 in 15.8 s, 64 in 28.6 s, 128
+in 29.2 s.
+
 ## Accuracy against the checkpoint's own precision
 
 Method: README, "Accuracy". About 6,800 generated tokens per row.
@@ -136,7 +170,8 @@ CUTLASS). Weight bytes read per decode token: BF16 trunk 5.20 GB, FP8 2.93, NVFP
 
 An 8,192-token prefill (default configuration, 1.20 s of kernel time, GPU 99% busy): matrix multiplies about 30%,
 hyper-connection combine and mean 18%, sparse attention 15%, expert routing, gather and scatter 13%, DeltaNet norms,
-convolution and recurrence 11%.
+convolution and recurrence 11%. With the [kernel changes](kernels.md) (1.11 s): trunk matrix multiplies 19%, routed
+experts 29% (half of it their grouped multiply), hyper-connection 20%, sparse attention 11%, DeltaNet 10%.
 
 ## Hibana with 3-bit experts: a speed probe, not a Heretic result
 

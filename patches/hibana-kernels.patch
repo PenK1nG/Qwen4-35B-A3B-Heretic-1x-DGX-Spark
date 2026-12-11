@@ -1,0 +1,1490 @@
+diff --git a/hibana/kernels/builds.py b/hibana/kernels/builds.py
+index 85e45c3..9f3f730 100644
+--- a/hibana/kernels/builds.py
++++ b/hibana/kernels/builds.py
+@@ -25,7 +25,7 @@ _builds: list[threading.Thread] = []
+ def needed(target, cfg, tp_size: int = 1) -> list:
+     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
+     at its first use, as before; one listed that the target never calls only costs its build."""
+-    from hibana.kernels import fp8_gemv_cuda, gdn_verify, inkling, iq2_moe, kv_copy, nemotron_moe, verify_attn_cuda, w3
++    from hibana.kernels import fp8_gemv_cuda, gdn_conv_cuda, gdn_verify, inkling, iq2_moe, kv_copy, nemotron_moe, verify_attn_cuda, w3
+     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
+     loaders = []
+     if target.family == "inkling":
+@@ -40,6 +40,8 @@ def needed(target, cfg, tp_size: int = 1) -> list:
+         from hibana.model.flashnext import ple
+         if spec and cfg.ssm_state in ("fp32", "fp16_sr"):
+             loaders.append(gdn_verify.module)
++        if cfg.ssm_state == "fp32":
++            loaders.append(gdn_conv_cuda.module)
+         if cfg.flashnext_trunk in ("fp8", "nvfp4"):  # decode rows (TrunkLinear); a BF16 trunk never calls it
+             loaders.append(fp8_gemv_cuda._module)
+         if cfg.trunk_tc_rows > 0:
+@@ -57,6 +59,9 @@ def needed(target, cfg, tp_size: int = 1) -> list:
+         if cfg.flashnext_experts == "cuda":
+             from hibana.kernels import qwen4_moe
+             loaders.append(qwen4_moe._module)
++        if cfg.kv_format == "nvfp4":  # large-prefill sparse attention
++            from hibana.kernels.qsa import sparse_nvfp4
++            loaders.append(sparse_nvfp4.load_sparse_nvfp4)
+         if (tp_size == 1 and cfg.ple_resident != "1") or cfg.ple_resident == "0":  # two Sparks hold the PLE table in device memory
+             loaders.append(ple._native)
+     if cfg.w3_decode or (spec and cfg.proposer == "mtp" and cfg.draft_head != "fp8"):  # 3-bit decode, or an MTP 2/3-bit draft head
+diff --git a/hibana/kernels/csrc/gdn_conv.cu b/hibana/kernels/csrc/gdn_conv.cu
+new file mode 100644
+index 0000000..7fb836e
+--- /dev/null
++++ b/hibana/kernels/csrc/gdn_conv.cu
+@@ -0,0 +1,215 @@
++// DeltaNet's prefill side kernel: the causal width-4 convolution and SiLU of `conv1d._causal_conv1d_fwd_kernel` with the
++// head-wise L2 norm of q and k (`fla.l2norm.l2norm_fwd`) in its epilogue, so q and k are written once.
++// The arithmetic is the two Triton kernels' instruction for instruction (products rounded to BF16, FP32 sum in tap
++// order, the SiLU's approximate exp, the norm's reduction tree and approximate square root): the output bits are theirs.
++#include <torch/extension.h>
++#include <c10/cuda/CUDAException.h>
++#include <c10/cuda/CUDAStream.h>
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++
++namespace {
++
++constexpr int TB = 16;        // tokens per program
++constexpr int FB = 256;       // features per program (two heads of q or k)
++constexpr int HEAD = 128;     // q/k head width
++constexpr int NT = 128;       // threads: two features each
++
++struct ConvParams {
++  const __nv_bfloat16* x;       // [T, dim]
++  const __nv_bfloat16* w;       // [dim, 4]
++  __nv_bfloat16* state;         // [slots, dim, 3]
++  const int32_t* cache;         // slot of each sequence, -1: skip it
++  const uint8_t* has_initial;   // may be null
++  const int32_t* start;         // [S + 1]
++  __nv_bfloat16* out;           // q [T, K] | k [T, K] | v [T, dim - 2K]
++  int64_t ss_slot, ss_dim, ss_tap;
++  int T, dim, K, S;
++  float eps;
++};
++
++__device__ __forceinline__ uint32_t mul_bf16x2(uint32_t a, uint32_t b) {
++  uint32_t r;
++  asm("mul.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
++  return r;
++}
++
++__device__ __forceinline__ float silu(float x) {
++  float e, r;
++  asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(x * __int_as_float(0xBFB8AA3B)));
++  asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(e + 1.0f));
++  return r;
++}
++
++__device__ __forceinline__ float low(uint32_t v) {
++  return __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(v & 0xFFFFu)));
++}
++
++__device__ __forceinline__ float high(uint32_t v) { return __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(v >> 16))); }
++
++__device__ __forceinline__ uint32_t pack2(float a, float b) {
++  return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(a))) |
++         (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
++}
++
++__global__ void conv_l2_kernel(const ConvParams p) {
++  __shared__ __align__(16) uint32_t sy[TB][FB / 2];
++  __shared__ int sseq[TB];
++  const int tid = threadIdx.x;
++  const int t0 = blockIdx.x * TB, c0 = blockIdx.y * FB, c = c0 + 2 * tid;
++  if (tid < TB) {  // the sequence of each token of the block
++    const int g = t0 + tid;
++    int lo = 0, hi = p.S - 1;
++    while (lo < hi) {
++      const int mid = (lo + hi + 1) / 2;
++      if (p.start[mid] <= g) lo = mid;
++      else hi = mid - 1;
++    }
++    sseq[tid] = lo;
++  }
++  // x[t0 - 3 .. t0 + TB - 1] of this thread's two features, as packed pairs
++  uint32_t xv[TB + 3];
++#pragma unroll
++  for (int i = 0; i < TB + 3; ++i) {
++    const int g = t0 - 3 + i;
++    xv[i] = (g >= 0 && g < p.T) ? *reinterpret_cast<const uint32_t*>(p.x + static_cast<int64_t>(g) * p.dim + c) : 0u;
++  }
++  const uint32_t* wp = reinterpret_cast<const uint32_t*>(p.w + static_cast<int64_t>(c) * 4);  // [w0 w1][w2 w3] of c, then of c+1
++  const uint32_t wa01 = wp[0], wa23 = wp[1], wb01 = wp[2], wb23 = wp[3];
++  uint32_t wt[4];  // tap j of the two features, packed (c low)
++  wt[0] = (wa01 & 0xFFFFu) | (wb01 << 16);
++  wt[1] = (wa01 >> 16) | (wb01 & 0xFFFF0000u);
++  wt[2] = (wa23 & 0xFFFFu) | (wb23 << 16);
++  wt[3] = (wa23 >> 16) | (wb23 & 0xFFFF0000u);
++  __syncthreads();
++#pragma unroll
++  for (int i = 0; i < TB; ++i) {
++    const int g = t0 + i;
++    if (g >= p.T) continue;
++    const int s = sseq[i], first = p.start[s];
++    uint32_t tap[4] = {xv[i], xv[i + 1], xv[i + 2], xv[i + 3]};
++    if (g - first < 3) {  // taps before the sequence: the slot's saved inputs, or zeros
++      const int slot = p.cache[s];
++      for (int j = 0; j < 3 - (g - first); ++j) {
++        const int m = first - (g - 3 + j);  // 1..3 tokens before the sequence
++        uint32_t v = 0u;
++        if (slot >= 0 && p.has_initial != nullptr && p.has_initial[s]) {
++          const __nv_bfloat16* st = p.state + slot * p.ss_slot + (3 - m) * p.ss_tap;
++          v = static_cast<uint32_t>(__bfloat16_as_ushort(st[c * p.ss_dim])) |
++              (static_cast<uint32_t>(__bfloat16_as_ushort(st[(c + 1) * p.ss_dim])) << 16);
++        }
++        tap[j] = v;
++      }
++    }
++    float a = 0.0f, b = 0.0f;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      const uint32_t pr = mul_bf16x2(tap[j], wt[j]);
++      a += low(pr);
++      b += high(pr);
++    }
++    sy[i][tid] = pack2(silu(a), silu(b));
++  }
++  __syncthreads();
++
++  const bool normed = c0 < 2 * p.K;
++  if (normed) {
++    // 16 lanes per (token, head): lane l holds features [8l, 8l + 8) of the head, the norm's reduction tree over them
++    const int group = tid >> 4, l = tid & 15;
++#pragma unroll
++    for (int r = 0; r < (TB * (FB / HEAD)) / (NT / 16); ++r) {
++      const int pair = r * (NT / 16) + group, i = pair / (FB / HEAD), h = pair % (FB / HEAD);
++      const int g = t0 + i;
++      const uint4 v = *reinterpret_cast<const uint4*>(&sy[i][h * (HEAD / 2) + 4 * l]);
++      const float e0 = low(v.x), e1 = high(v.x), e2 = low(v.y), e3 = high(v.y);
++      const float e4 = low(v.z), e5 = high(v.z), e6 = low(v.w), e7 = high(v.w);
++      float var = ((e0 * e0 + e2 * e2) + (e4 * e4 + e6 * e6)) + ((e1 * e1 + e3 * e3) + (e5 * e5 + e7 * e7));
++      var += __shfl_xor_sync(0xFFFFFFFFu, var, 8, 32);
++      var += __shfl_xor_sync(0xFFFFFFFFu, var, 4, 32);
++      var += __shfl_xor_sync(0xFFFFFFFFu, var, 2, 32);
++      var += __shfl_xor_sync(0xFFFFFFFFu, var, 1, 32);
++      if (g >= p.T || p.cache[sseq[i]] < 0) continue;
++      float norm;
++      asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(norm) : "f"(p.eps + var));
++      float q[8];
++      const float e[8] = {e0, e1, e2, e3, e4, e5, e6, e7};
++#pragma unroll
++      for (int k = 0; k < 8; ++k) asm("div.full.f32 %0, %1, %2;" : "=f"(q[k]) : "f"(e[k]), "f"(norm));
++      const int col = c0 + h * HEAD + 8 * l;  // q is [0, K), k is [K, 2K): each its own [T, K] block
++      const int64_t at = col < p.K ? static_cast<int64_t>(g) * p.K + col
++                                   : static_cast<int64_t>(p.T) * p.K + static_cast<int64_t>(g) * p.K + (col - p.K);
++      *reinterpret_cast<uint4*>(p.out + at) = make_uint4(pack2(q[0], q[1]), pack2(q[2], q[3]), pack2(q[4], q[5]), pack2(q[6], q[7]));
++    }
++  } else {
++    const int vdim = p.dim - 2 * p.K;
++#pragma unroll
++    for (int r = 0; r < (TB * (FB / 8)) / NT; ++r) {
++      const int piece = r * NT + tid, i = piece / (FB / 8), k = piece % (FB / 8);
++      const int g = t0 + i;
++      if (g >= p.T || p.cache[sseq[i]] < 0) continue;
++      *reinterpret_cast<uint4*>(p.out + 2 * static_cast<int64_t>(p.T) * p.K + static_cast<int64_t>(g) * vdim + (c0 - 2 * p.K) + 8 * k) =
++          *reinterpret_cast<const uint4*>(&sy[i][4 * k]);
++    }
++  }
++}
++
++// The slot of each sequence keeps its last three inputs (a sequence shorter than three shifts its saved ones).
++__global__ void conv_state_kernel(const ConvParams p) {
++  const int s = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x;
++  const int slot = p.cache[s], first = p.start[s], len = p.start[s + 1] - first;
++  if (slot < 0 || len <= 0 || c >= p.dim) return;
++  __nv_bfloat16* st = p.state + slot * p.ss_slot + c * p.ss_dim;
++  const bool has = p.has_initial != nullptr && p.has_initial[s];
++  __nv_bfloat16 v[3];
++#pragma unroll
++  for (int i = 0; i < 3; ++i) {
++    const int at = len - 3 + i;  // position in the sequence
++    if (at >= 0) v[i] = p.x[static_cast<int64_t>(first + at) * p.dim + c];
++    else if (has) v[i] = st[(3 + at) * p.ss_tap];
++    else v[i] = __float2bfloat16(0.0f);
++  }
++#pragma unroll
++  for (int i = 0; i < 3; ++i) st[i * p.ss_tap] = v[i];
++}
++
++torch::Tensor conv_l2(torch::Tensor x, torch::Tensor w, torch::Tensor state, torch::Tensor cache, torch::Tensor has_initial,
++                      torch::Tensor start, torch::Tensor out, int64_t key_dim, double eps) {
++  const auto bf16 = at::kBFloat16;
++  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == bf16 && x.stride(1) == 1 && x.stride(0) == x.size(1),
++              "conv_l2: x must be a contiguous cuda BF16 [T, dim]");
++  const int64_t T = x.size(0), dim = x.size(1), S = start.numel() - 1;
++  TORCH_CHECK(dim % FB == 0 && key_dim % FB == 0 && 2 * key_dim <= dim && key_dim > 0, "conv_l2: dim and key_dim in multiples of 256");
++  TORCH_CHECK(w.scalar_type() == bf16 && w.dim() == 2 && w.size(0) == dim && w.size(1) == 4 && w.is_contiguous(), "conv_l2: weight [dim, 4]");
++  TORCH_CHECK(state.scalar_type() == bf16 && state.dim() == 3 && state.size(1) == dim && state.size(2) == 3, "conv_l2: states [slots, dim, 3]");
++  TORCH_CHECK(cache.scalar_type() == at::kInt && start.scalar_type() == at::kInt && cache.numel() == S && S >= 1 &&
++              cache.is_contiguous() && start.is_contiguous(), "conv_l2: int32 slots and sequence starts");
++  TORCH_CHECK(!has_initial.defined() || has_initial.numel() == 0 ||
++              (has_initial.scalar_type() == at::kBool && has_initial.numel() == S && has_initial.is_contiguous()), "conv_l2: bool has_initial");
++  TORCH_CHECK(out.scalar_type() == bf16 && out.numel() == T * dim && out.is_contiguous(), "conv_l2: out");
++  ConvParams p;
++  p.x = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
++  p.w = reinterpret_cast<const __nv_bfloat16*>(w.data_ptr());
++  p.state = reinterpret_cast<__nv_bfloat16*>(state.data_ptr());
++  p.cache = cache.data_ptr<int32_t>();
++  p.has_initial = has_initial.defined() && has_initial.numel() ? reinterpret_cast<const uint8_t*>(has_initial.data_ptr()) : nullptr;
++  p.start = start.data_ptr<int32_t>();
++  p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
++  p.ss_slot = state.stride(0);
++  p.ss_dim = state.stride(1);
++  p.ss_tap = state.stride(2);
++  p.T = static_cast<int>(T);
++  p.dim = static_cast<int>(dim);
++  p.K = static_cast<int>(key_dim);
++  p.S = static_cast<int>(S);
++  p.eps = static_cast<float>(eps);
++  const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
++  conv_l2_kernel<<<dim3((p.T + TB - 1) / TB, p.dim / FB), NT, 0, stream>>>(p);
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++  conv_state_kernel<<<dim3(p.S, p.dim / 256), 256, 0, stream>>>(p);  // after the convolution read the saved inputs
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++  return out;
++}
++
++}  // namespace
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("conv_l2", &conv_l2); }
+diff --git a/hibana/kernels/csrc/hyper_mix_tc.cu b/hibana/kernels/csrc/hyper_mix_tc.cu
+index 6796d12..40bb0f6 100644
+--- a/hibana/kernels/csrc/hyper_mix_tc.cu
++++ b/hibana/kernels/csrc/hyper_mix_tc.cu
+@@ -79,6 +79,9 @@ __global__ void __launch_bounds__(128) hyper_down_tc_kernel(
+   // Prefetch first weight chunk before the main loop
+   uint4 wv0_cur = __ldcs(reinterpret_cast<const uint4*>(w_row0 + k_begin + t * 16));
+   uint4 wv1_cur = __ldcs(reinterpret_cast<const uint4*>(w_row1 + k_begin + t * 16));
++  // the weights start streaming under the producer's tail, and the up kernel may place its blocks and do the same
++  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
++  asm volatile("griddepcontrol.wait;\n" ::: "memory");  // `x` is the producer's
+ 
+   for (int k = k_begin; k < k_end; k += 256) {
+     uint4 wv0_nxt, wv1_nxt;
+@@ -632,21 +635,23 @@ torch::Tensor hyper_mix_tc(
+   auto out = torch::empty({M, H}, normed.options().dtype(at::kBFloat16));
+ 
+   dim3 grid_down(N_down / 16, kSplitK);
+-  hyper_down_tc_kernel<<<grid_down, 128, 0, stream>>>(
+-      partials.data_ptr<float>(),
+-      reinterpret_cast<const __nv_bfloat16*>(normed.data_ptr()),
+-      static_cast<const uint8_t*>(w_down.data_ptr()),
+-      M, N_down, K);
++  cudaLaunchAttribute attr[1];
++  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
++  attr[0].val.programmaticStreamSerializationAllowed = 1;
+ 
+   cudaLaunchConfig_t cfg = {};
+-  cfg.gridDim = dim3(H / 16);
++  cfg.gridDim = grid_down;
+   cfg.blockDim = dim3(128);
+   cfg.stream = stream;
+-  cudaLaunchAttribute attr[1];
+-  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+-  attr[0].val.programmaticStreamSerializationAllowed = 1;
+   cfg.attrs = attr;
+   cfg.numAttrs = 1;
++  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_down_tc_kernel,
++      partials.data_ptr<float>(),
++      reinterpret_cast<const __nv_bfloat16*>(normed.data_ptr()),
++      static_cast<const uint8_t*>(w_down.data_ptr()),
++      M, N_down, K));
++
++  cfg.gridDim = dim3(H / 16);
+   if (N_down == 256) {
+     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_tc_kernel<256>,
+         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+diff --git a/hibana/kernels/csrc/inkling.cu b/hibana/kernels/csrc/inkling.cu
+index 9e5244e..6430b2b 100644
+--- a/hibana/kernels/csrc/inkling.cu
++++ b/hibana/kernels/csrc/inkling.cu
+@@ -761,12 +761,17 @@ __global__ void __launch_bounds__(kGemvMaxSplit * kGemvPerBlock * 32) gemv_kerne
+ }
+ 
+ // Query, key and value of 5-24 rows on the tensor cores (`qkv`): a block takes kQkvTile output rows of one segment,
+-// converts their E4M3 weights to BF16 in shared memory a kQkvK-column step at a time (the next step's bytes already in
+-// registers) and multiplies them with the rows' BF16 inputs (m16n8k16, FP32 accumulation, one 8-row group of inputs a
+-// product), kQkvSplit warp groups each taking a quarter of a step's columns and adding their sums in order at the end.
++// converts their E4M3 weights to BF16 in shared memory a kQkvK-column step at a time and multiplies them with the rows'
++// BF16 inputs (m16n8k16, FP32 accumulation, one 8-row group of inputs a product), kQkvSplit warp groups each taking a
++// quarter of a step's columns and adding their sums in order at the end.
+ // Found by the kernel design agent. A call costs about one read of the matrix, less than three activation quantizations
+ // and FP8 GEMMs, and the activations stay BF16. The sum order differs from `gemv_kernel`'s, so a row's result depends
+ // on whether it runs here or there.
++// The weights are what a call waits for, so a thread keeps D steps of them in flight in registers: the first D are
++// loaded before the producer's tail ends, and each step's registers are refilled as soon as they are in shared memory.
++// One step ahead, a few-block grid drew a fraction of the memory's bandwidth (Flash-Next's trunk on a GB10, a matrix a
++// call, GB/s with one step ahead -> D: 512 x 2048 139 -> 215, 1024 x 2048 190 -> 249, 8192 x 2048 228 -> 239; a plain
++// read of the same bytes 230-243). D does not enter the arithmetic.
+ // A BF16 matrix's rows (RAW) are staged the same way, eight threads a row, each reading four 16-byte runs that are
+ // contiguous along the row; the products are the same. One to three segments. Its NF12 copy's rows too: a thread reads
+ // a 384-byte chunk's meta words 2 j, 2 j + 1 and 16 + 2 j, 17 + 2 j and their groups' low bytes, and rebuilds the BF16
+@@ -781,12 +786,18 @@ __device__ __forceinline__ void mma_bf16(float* c, unsigned a0, unsigned a1, uns
+   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+ }
++__device__ __forceinline__ uint4 load_run(const void* p) {
++  uint4 v;
++  asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
++  return v;
++}
+ 
+-template <int NT, int F>  // 8-row groups of inputs: rows <= 8 NT; F: how the matrix is stored
++// y [rows, n] as one array; with cut < n as [rows, cut] followed by [rows, n - cut] (`qkv_split`).
++template <int NT, int F, int D>  // 8-row groups of inputs: rows <= 8 NT; F: how the matrix is stored; D: steps in flight
+ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ w,
+                                                           const float* __restrict__ scales, uint16_t* __restrict__ y, int rows, int k,
+                                                           int n, int first, int second, int64_t set_stride,
+-                                                          const uint4* __restrict__ escapes) {
++                                                          const uint4* __restrict__ escapes, int cut) {
+   constexpr bool RAW = F == kBf16, NF12 = F == kNf12;
+   grid_launch();
+   int tile = blockIdx.x, seg = 0, begin = 0, end = first;
+@@ -799,93 +810,101 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
+   const int tid = threadIdx.x, warp = (tid / 32) % (kQkvTile / 16), part = tid / (kQkvTile * 2), lane = tid % 32;
+   const int r = lane / 4, kp = lane % 4 * 2;
+   const uint16_t* xs = x + seg * set_stride;
+-  __shared__ uint16_t sw[kQkvTile][kQkvK + 8];
+-  __shared__ uint16_t sx[NT * 8][kQkvK + 8];
++  __shared__ __align__(16) uint16_t sw[kQkvTile][kQkvK + 8];
++  __shared__ __align__(16) uint16_t sx[NT * 8][kQkvK + 8];
+   float c[NT][4] = {};
+   constexpr int WP = NF12 ? 2 : RAW ? 4 : kQkvK / (32 * kQkvSplit);     // 16-byte weight loads a thread a step
+   constexpr int XP = (NT * 8 * kQkvK + kQkvThreads * 8 - 1) / (kQkvThreads * 8);  // and input loads
+-  uint4 wr[WP], xr[XP];
+-  uint2 wm[2];  // NF12: the meta words of the groups in wr
++  uint4 wr[D][WP], xr[XP];
++  uint2 wm[D][2];  // NF12: the meta words of the groups in wr
+   const int own = tid / (kQkvThreads / kQkvTile), j8 = tid % (kQkvThreads / kQkvTile);  // BF16, NF12: the thread's row, its place in it
+   const int steps = k / kQkvK;
+-  for (int step = -1; step < steps; ++step) {
+-    const int kb = (step + 1) * kQkvK;
+-    if (kb < k) {  // the next step's bytes into registers
+-#pragma unroll
+-      for (int j = 0; j < WP; ++j) {
+-        const int i = tid * 16 + j * kQkvThreads * 16, rr = RAW || NF12 ? own : i / kQkvK, kk = i % kQkvK;
+-        uint4 v = make_uint4(0, 0, 0, 0);
+-        uint2 u = make_uint2(0, 0);
+-        if (base + rr < end) {
+-          const uint8_t* chunk = w + (static_cast<int64_t>(base + rr) * k + kb) / 2 * 3;  // NF12: 384 bytes a step
+-          const uint8_t* p = NF12 ? chunk + 128 + 128 * j + 16 * j8
+-                           : RAW ? w + (static_cast<int64_t>(base + rr) * k + kb) * 2 + 128 * j + 16 * j8
+-                                 : w + static_cast<int64_t>(base + rr) * k + kb + kk;
+-          asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+-          if constexpr (NF12) {
+-            asm volatile("ld.global.v2.u32 {%0,%1}, [%2];" : "=r"(u.x), "=r"(u.y) : "l"(chunk + 64 * j + 8 * j8));
+-          }
+-        }
+-        wr[j] = v;
+-        if constexpr (NF12) wm[j] = u;
+-      }
+-      if (step < 0) grid_wait();  // the inputs are the previous kernel's
+-#pragma unroll
+-      for (int j = 0; j < XP; ++j) {
+-        const int i = tid * 8 + j * kQkvThreads * 8, t = i / kQkvK, kk = i % kQkvK;
+-        uint4 v = make_uint4(0, 0, 0, 0);
+-        if (t < rows) {
+-          const uint16_t* p = xs + static_cast<int64_t>(t) * k + kb + kk;
+-          asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
++  const auto load_weights = [&](uint4(&to)[WP], uint2(&meta)[2], int step) {
++    const int kb = step * kQkvK;
++#pragma unroll
++    for (int j = 0; j < WP; ++j) {
++      const int i = tid * 16 + j * kQkvThreads * 16, rr = RAW || NF12 ? own : i / kQkvK, kk = i % kQkvK;
++      uint4 v = make_uint4(0, 0, 0, 0);
++      uint2 u = make_uint2(0, 0);
++      if (step < steps && base + rr < end) {
++        const uint8_t* chunk = w + (static_cast<int64_t>(base + rr) * k + kb) / 2 * 3;  // NF12: 384 bytes a step
++        const uint8_t* p = NF12 ? chunk + 128 + 128 * j + 16 * j8
++                         : RAW ? w + (static_cast<int64_t>(base + rr) * k + kb) * 2 + 128 * j + 16 * j8
++                               : w + static_cast<int64_t>(base + rr) * k + kb + kk;
++        v = load_run(p);
++        if constexpr (NF12) {
++          asm volatile("ld.global.v2.u32 {%0,%1}, [%2];" : "=r"(u.x), "=r"(u.y) : "l"(chunk + 64 * j + 8 * j8));
+         }
+-        xr[j] = v;
+       }
++      to[j] = v;
++      if constexpr (NF12) meta[j] = u;
+     }
+-    if (step >= 0) {  // this step's products from shared memory
+-#pragma unroll
+-      for (int ki = 0; ki < kQkvK / kQkvSplit; ki += 16) {
+-        const int kc = part * (kQkvK / kQkvSplit) + ki;
+-        const unsigned a0 = load_pair(&sw[warp * 16 + r][kc + kp]), a1 = load_pair(&sw[warp * 16 + r + 8][kc + kp]);
+-        const unsigned a2 = load_pair(&sw[warp * 16 + r][kc + kp + 8]), a3 = load_pair(&sw[warp * 16 + r + 8][kc + kp + 8]);
++  };
++  const auto load_inputs = [&](int step) {
+ #pragma unroll
+-        for (int t = 0; t < NT; ++t) mma_bf16(c[t], a0, a1, a2, a3, load_pair(&sx[t * 8 + r][kc + kp]), load_pair(&sx[t * 8 + r][kc + kp + 8]));
+-      }
+-      __syncthreads();
++    for (int j = 0; j < XP; ++j) {
++      const int i = tid * 8 + j * kQkvThreads * 8, t = i / kQkvK, kk = i % kQkvK;
++      uint4 v = make_uint4(0, 0, 0, 0);
++      if (step < steps && t < rows) v = load_run(xs + static_cast<int64_t>(t) * k + step * kQkvK + kk);
++      xr[j] = v;
+     }
+-    if (kb < k) {  // the next step into shared memory, the weights as BF16 (exact from E4M3 and from NF12)
++  };
+ #pragma unroll
+-      for (int j = 0; j < WP; ++j) {
+-        if constexpr (NF12) {
++  for (int d = 0; d < D; ++d) load_weights(wr[d], wm[d], d);
++  grid_wait();  // the inputs are the previous kernel's
++  load_inputs(0);
++  for (int round = 0; round < steps; round += D) {
+ #pragma unroll
+-          for (int h = 0; h < 2; ++h) {
+-            const uint32_t meta = h ? wm[j].y : wm[j].x, lo0 = h ? wr[j].z : wr[j].x, lo1 = h ? wr[j].w : wr[j].y;
+-            uint4 d = nf12_decode(meta, lo0, lo1);
+-            if (meta == 0u) {  // an escaped group's values are in the side buffer; a row past the segment is zeros
+-              d = base + own < end ? __ldg(escapes + lo0) : make_uint4(0, 0, 0, 0);
++    for (int d = 0; d < D; ++d) {
++      const int step = round + d;
++      if (step < steps) {  // this step into shared memory, the weights as BF16 (exact from E4M3 and from NF12)
++#pragma unroll
++        for (int j = 0; j < WP; ++j) {
++          if constexpr (NF12) {
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++              const uint32_t meta = h ? wm[d][j].y : wm[d][j].x, lo0 = h ? wr[d][j].z : wr[d][j].x, lo1 = h ? wr[d][j].w : wr[d][j].y;
++              uint4 g = nf12_decode(meta, lo0, lo1);
++              if (meta == 0u) {  // an escaped group's values are in the side buffer; a row past the segment is zeros
++                g = base + own < end ? __ldg(escapes + lo0) : make_uint4(0, 0, 0, 0);
++              }
++              *reinterpret_cast<uint4*>(&sw[own][8 * (16 * j + 2 * j8 + h)]) = g;
++            }
++          } else if constexpr (RAW) {
++            *reinterpret_cast<uint4*>(&sw[own][64 * j + 8 * j8]) = wr[d][j];
++          } else {
++            const int i = tid * 16 + j * kQkvThreads * 16, rr = i / kQkvK, kk = i % kQkvK;
++            const uint16_t* vp = reinterpret_cast<const uint16_t*>(&wr[d][j]);
++#pragma unroll
++            for (int p = 0; p < 8; ++p) {
++              const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(vp[p], __NV_E4M3)));
++              *reinterpret_cast<__nv_bfloat162*>(&sw[rr][kk + 2 * p]) = __floats2bfloat162_rn(f.x, f.y);
+             }
+-            *reinterpret_cast<uint4*>(&sw[own][8 * (16 * j + 2 * j8 + h)]) = d;
+-          }
+-        } else if constexpr (RAW) {
+-          *reinterpret_cast<uint4*>(&sw[own][64 * j + 8 * j8]) = wr[j];
+-        } else {
+-          const int i = tid * 16 + j * kQkvThreads * 16, rr = i / kQkvK, kk = i % kQkvK;
+-          const uint16_t* vp = reinterpret_cast<const uint16_t*>(&wr[j]);
+-#pragma unroll
+-          for (int p = 0; p < 8; ++p) {
+-            const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(vp[p], __NV_E4M3)));
+-            *reinterpret_cast<__nv_bfloat162*>(&sw[rr][kk + 2 * p]) = __floats2bfloat162_rn(f.x, f.y);
+           }
+         }
+-      }
+ #pragma unroll
+-      for (int j = 0; j < XP; ++j) {
+-        const int i = tid * 8 + j * kQkvThreads * 8, t = i / kQkvK, kk = i % kQkvK;
+-        if (t < NT * 8) *reinterpret_cast<uint4*>(&sx[t][kk]) = xr[j];
++        for (int j = 0; j < XP; ++j) {
++          const int i = tid * 8 + j * kQkvThreads * 8, t = i / kQkvK, kk = i % kQkvK;
++          if (t < NT * 8) *reinterpret_cast<uint4*>(&sx[t][kk]) = xr[j];
++        }
++        load_weights(wr[d], wm[d], step + D);
++        load_inputs(step + 1);
++        __syncthreads();
++#pragma unroll
++        for (int ki = 0; ki < kQkvK / kQkvSplit; ki += 16) {
++          const int kc = part * (kQkvK / kQkvSplit) + ki;
++          const unsigned a0 = load_pair(&sw[warp * 16 + r][kc + kp]), a1 = load_pair(&sw[warp * 16 + r + 8][kc + kp]);
++          const unsigned a2 = load_pair(&sw[warp * 16 + r][kc + kp + 8]), a3 = load_pair(&sw[warp * 16 + r + 8][kc + kp + 8]);
++#pragma unroll
++          for (int t = 0; t < NT; ++t) mma_bf16(c[t], a0, a1, a2, a3, load_pair(&sx[t * 8 + r][kc + kp]), load_pair(&sx[t * 8 + r][kc + kp + 8]));
++        }
++        __syncthreads();
+       }
+-      __syncthreads();
+     }
+   }
+-  __shared__ float partial[kQkvSplit][NT * 8][kQkvTile];
++  // the quarters' sums, in the staged weights' place (every product is done)
++  static_assert(sizeof(float) * kQkvSplit * NT * 8 * kQkvTile <= sizeof(sw), "the partial sums fit the weights' buffer");
++  float(*partial)[NT * 8][kQkvTile] = reinterpret_cast<float(*)[NT * 8][kQkvTile]>(&sw[0][0]);
+ #pragma unroll
+   for (int t = 0; t < NT; ++t) {
+     const int token = t * 8 + lane % 4 * 2;
+@@ -905,7 +924,9 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
+         float v = partial[0][tt][row - base];
+ #pragma unroll
+         for (int p = 1; p < kQkvSplit; ++p) v += partial[p][tt][row - base];
+-        y[static_cast<int64_t>(tt) * n + row] = float_to_bf16(v * scale);
++        const int64_t at = row < cut ? static_cast<int64_t>(tt) * cut + row
++                                     : static_cast<int64_t>(rows) * cut + static_cast<int64_t>(tt) * (n - cut) + (row - cut);
++        y[at] = float_to_bf16(v * scale);
+       }
+     }
+   }
+@@ -1769,6 +1790,7 @@ __global__ void __launch_bounds__(kThreads, 2) swa_kernel(
+ // The decode glue's entry points (the kernels' comments have the arithmetic). An empty tensor stands for "none".
+ torch::Tensor gemv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes = {});
+ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes = {});
++std::vector<torch::Tensor> qkv_split(torch::Tensor x, torch::Tensor w, int64_t first, torch::Tensor scales);
+ 
+ torch::Tensor mix(torch::Tensor states, int64_t count, torch::Tensor partial, torch::Tensor queries, int64_t outputs,
+                   torch::Tensor down, torch::Tensor forget, torch::Tensor gain, torch::Tensor sources,
+@@ -2067,8 +2089,9 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t seco
+ // x [M, K] or [S, M, K] BF16 and w [N, K], E4M3 with an FP32 scale a segment or BF16, or a BF16 matrix's NF12 copy
+ // (uint8 [N, 3K / 2], its scales and its side buffer `escapes`): one to three stacked matrices (rows from `first` and
+ // `second`, N for none), 5 <= M <= 24, K a multiple of 256 -> [M, N] BF16 (`qkv_kernel`). Programmatic dependent
+-// launch as `gemv`.
+-torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes) {
++// launch as `gemv`. With `split` the second segment's columns follow the first's instead of sharing their rows
++// (`qkv_split`), and the result is one flat array.
++torch::Tensor qkv_launch(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes, bool split) {
+   check(x.is_cuda() && (x.dim() == 2 || x.dim() == 3) && x.is_contiguous() && x.scalar_type() == torch::kBFloat16, "x must be contiguous BF16 [(S,) M, K]");
+   const int sets = x.dim() == 3 ? x.size(0) : 1, m = x.size(-2), k = x.size(-1), n = w.size(0);
+   const bool fp8 = w.scalar_type() == torch::kFloat8_e4m3fn, nf12 = w.scalar_type() == torch::kUInt8;
+@@ -2081,7 +2104,7 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
+   check(!nf12 || (escapes.is_cuda() && escapes.scalar_type() == torch::kInt16 && escapes.is_contiguous() && escapes.dim() == 2 &&
+                   escapes.size(0) >= 1 && escapes.size(1) == 8), "an NF12 matrix has an int16 [E, 8] side buffer");
+   check(m >= 5 && m <= 24 && k % kQkvK == 0, "unexpected projection shape");
+-  auto out = torch::empty({m, n}, x.options());
++  auto out = split ? torch::empty({static_cast<int64_t>(m) * n}, x.options()) : torch::empty({m, n}, x.options());
+   const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
+   const auto* wp = reinterpret_cast<const uint8_t*>(w.data_ptr());
+   const float* sp = fp8 || nf12 ? scales.data_ptr<float>() : nullptr;
+@@ -2098,10 +2121,19 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
+   cfg.attrs = attr;
+   cfg.numAttrs = 1;
+   const int64_t stride = sets > 1 ? static_cast<int64_t>(m) * k : 0;
+-#define LAUNCH_QKV(NT_)                                                                                                 \
+-  C10_CUDA_CHECK(fp8 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kFp8>, xp, wp, sp, op, m, k, n, fi, si, stride, ep)     \
+-                 : nf12 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kNf12>, xp, wp, sp, op, m, k, n, fi, si, stride, ep) \
+-                        : cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kBf16>, xp, wp, sp, op, m, k, n, fi, si, stride, ep))
++  const int cut = split ? fi : static_cast<int>(n);
++  // steps of weights in flight a thread: a few blocks, or more than one wave of them, need the most (NF12: one, its
++  // registers go to the decode)
++  const int tiles = cfg.gridDim.x, ahead = tiles <= 64 || tiles > 192 ? 8 : 4;
++#define LAUNCH_QKV_D(NT_, F_, D_) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, F_, D_>, xp, wp, sp, op, m, k, n, fi, si, stride, ep, cut))
++#define LAUNCH_QKV(NT_)                                   \
++  do {                                                    \
++    if (nf12) LAUNCH_QKV_D(NT_, kNf12, 1);                \
++    else if (fp8 && ahead == 8) LAUNCH_QKV_D(NT_, kFp8, 8);   \
++    else if (fp8) LAUNCH_QKV_D(NT_, kFp8, 4);             \
++    else if (ahead == 8) LAUNCH_QKV_D(NT_, kBf16, 8);     \
++    else LAUNCH_QKV_D(NT_, kBf16, 4);                     \
++  } while (0)
+   if (m <= 8) {
+     LAUNCH_QKV(1);
+   } else if (m <= 16) {
+@@ -2110,9 +2142,24 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
+     LAUNCH_QKV(3);
+   }
+ #undef LAUNCH_QKV
++#undef LAUNCH_QKV_D
+   return out;
+ }
+ 
++torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes) {
++  return qkv_launch(x, w, first, second, scales, escapes, false);
++}
++
++// `qkv` of two stacked E4M3 matrices, rows [0, first) and [first, N), on one x [M, K] -> {[M, first], [M, N - first]},
++// each contiguous: the two projections of one input from one launch, with each one's own scale.
++std::vector<torch::Tensor> qkv_split(torch::Tensor x, torch::Tensor w, int64_t first, torch::Tensor scales) {
++  const int64_t n = w.size(0);
++  check(x.dim() == 2 && w.scalar_type() == torch::kFloat8_e4m3fn && first > 0 && first < n, "two stacked E4M3 matrices and one x");
++  const int64_t m = x.size(0);
++  auto out = qkv_launch(x, w, first, n, scales, torch::Tensor(), true);
++  return {out.narrow(0, 0, m * first).view({m, first}), out.narrow(0, m * first, m * (n - first)).view({m, n - first})};
++}
++
+ // x [R, W] BF16 or FP32, weight [W] FP32 or empty -> x rsqrt(mean(x^2) + eps) (* weight), BF16 or FP32 [R, W];
+ // with `into` (FP32 [R, slots, W]) written to into[:, slot] instead.
+ torch::Tensor rms(torch::Tensor x, torch::Tensor weight, double eps, bool out_bf16, torch::Tensor into, int64_t slot) {
+@@ -2276,6 +2323,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+   m.def("route_logits", &route_logits);
+   m.def("gemv", &gemv);
+   m.def("qkv", &qkv);
++  m.def("qkv_split", &qkv_split);
+   m.def("rms", &rms);
+   m.def("state", &state);
+   m.def("prefill_swa", &prefill_swa);
+diff --git a/hibana/kernels/fla/layernorm_gated.py b/hibana/kernels/fla/layernorm_gated.py
+index 51323e7..69e3fd1 100644
+--- a/hibana/kernels/fla/layernorm_gated.py
++++ b/hibana/kernels/fla/layernorm_gated.py
+@@ -36,6 +36,8 @@ def _layer_norm_fwd_1pass_kernel(
+     USE_GDC: tl.constexpr = False,
+     QUANT: tl.constexpr = False,  # Y is E4M3: the BF16 output divided by Scale and clamped (fp8_quant.quant_fp8)
+     Scale=None,
++    HAS_PEAKS: tl.constexpr = False,  # max |Y| of each row block into Peaks (fp32 bits, zero on entry)
++    Peaks=None,
+ ):
+     if USE_GDC:
+         tl.extra.cuda.gdc_wait()
+@@ -100,6 +102,10 @@ def _layer_norm_fwd_1pass_kernel(
+     else:
+         tl.store(Y_base, y, mask=mask)
+ 
++    if HAS_PEAKS:  # the non-negative fp32 bits order as the values, so the integer max is the float max
++        peak = tl.max(tl.max(tl.where(mask, tl.abs(y.to(tl.bfloat16).to(tl.float32)), 0.0), axis=1), axis=0)
++        tl.atomic_max(Peaks + tl.program_id(0), peak.to(tl.int32, bitcast=True), sem="relaxed")
++
+     if USE_GDC:
+         tl.extra.cuda.gdc_launch_dependents()
+ 
+@@ -129,6 +135,7 @@ def _layer_norm_fwd(
+     group_size=None,
+     activation: str = "swish",
+     quant_scale=None,
++    peaks: bool = False,
+ ):
+     M, N = x.shape
+     if group_size is None:
+@@ -156,6 +163,11 @@ def _layer_norm_fwd(
+     # Update grid to use rows_per_block
+     grid = (cdiv(M, rows_per_block), ngroups)
+     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
++    parts = None
++    if peaks:
++        with device_context(x.device):
++            parts = torch.zeros((grid[0],), dtype=torch.int32, device=x.device)
++        pdl_kwargs.update(HAS_PEAKS=True, Peaks=parts)
+     with device_context(x.device):
+         _layer_norm_fwd_1pass_kernel[grid](
+             x,
+@@ -178,6 +190,8 @@ def _layer_norm_fwd(
+             Scale=quant_scale,
+             **pdl_kwargs,
+         )
++    if parts is not None:
++        out._hibana_amax_parts = parts.view(torch.float32)
+     return out, rstd
+ 
+ 
+@@ -189,8 +203,10 @@ def rms_norm_gated(
+     eps=1e-6,
+     group_size=None,
+     activation: str = "swish",
++    peaks: bool = False,
+ ):
+-    """Grouped RMS norm of x, then times activation(z) when z is given ("swish"/"silu" or "sigmoid")."""
++    """Grouped RMS norm of x, then times activation(z) when z is given ("swish"/"silu" or "sigmoid").
++    `peaks`: attach the output's block maxima, so a following FP8 quantization needs no max pass over it."""
+ 
+     x_shape_og = x.shape
+     # reshape input data into 2D tensor
+@@ -210,8 +226,12 @@ def rms_norm_gated(
+         z=z,
+         group_size=group_size,
+         activation=activation,
++        peaks=peaks,
+     )
+-    return y.reshape(x_shape_og)
++    out = y.reshape(x_shape_og)
++    if peaks:  # the attribute follows the tensor handed on, not the 2D view the kernel wrote
++        out._hibana_amax_parts = y._hibana_amax_parts
++    return out
+ 
+ 
+ def rms_norm_gated_quant(*, x, weight, z, scale, eps=1e-6, group_size=None, activation: str = "swish"):
+diff --git a/hibana/kernels/flashnext_fused.py b/hibana/kernels/flashnext_fused.py
+index 9fc083b..210c484 100644
+--- a/hibana/kernels/flashnext_fused.py
++++ b/hibana/kernels/flashnext_fused.py
+@@ -685,23 +685,36 @@ def silu_mul(gu: torch.Tensor) -> torch.Tensor:
+     return y
+ 
+ 
++PEAK_ROWS, PEAK_SLOTS = 1024, 2048  # attention output rows that get block maxima, and how many
++
++
+ # ---- attention output gate: out[t, h*D + d] = attn[t, h, d] * sigmoid(gate[t, h, d]) (gate may be strided) ----
+ @triton.jit
+-def _sigmoid_gate_kernel(A, G, Y, stride_at, stride_ah, stride_gt, stride_gh, stride_y, D: tl.constexpr, BLOCK: tl.constexpr):
++def _sigmoid_gate_kernel(A, G, Y, Peaks, stride_at, stride_ah, stride_gt, stride_gh, stride_y, SLOTS, D: tl.constexpr, BLOCK: tl.constexpr,
++                         HAS_PEAKS: tl.constexpr):
+     t = tl.program_id(0)
+     h = tl.program_id(1)
+     d = tl.arange(0, BLOCK)
+     mask = d < D
+     a = tl.load(A + t * stride_at + h * stride_ah + d, mask=mask, other=0.0).to(tl.float32)
+     g = tl.load(G + t * stride_gt + h * stride_gh + d, mask=mask, other=0.0).to(tl.float32)
+-    tl.store(Y + t * stride_y + h * D + d, (a * _sigmoid(g)).to(tl.bfloat16), mask=mask)
++    y = (a * _sigmoid(g)).to(tl.bfloat16)
++    tl.store(Y + t * stride_y + h * D + d, y, mask=mask)
++    if HAS_PEAKS:  # non-negative fp32 bits order as the values, so the integer max is the float max
++        peak = tl.max(tl.where(mask, tl.abs(y.to(tl.float32)), 0.0), axis=0)
++        tl.atomic_max(Peaks + t % SLOTS, peak.to(tl.int32, bitcast=True), sem="relaxed")
+ 
+ 
+ def sigmoid_gate(attn: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+-    """attn [T, H, D] (any token/head strides, unit last stride), gate the same -> bf16 [T, H*D]."""
++    """attn [T, H, D] (any token/head strides, unit last stride), gate the same -> bf16 [T, H*D]; for prefill-sized
++    outputs with its block maxima attached, so the output projection quantizes without a max pass."""
+     t, h, d = attn.shape
+     y = torch.empty((t, h * d), dtype=torch.bfloat16, device=attn.device)
+-    _sigmoid_gate_kernel[(t, h)](attn, gate, y, attn.stride(0), attn.stride(1), gate.stride(0), gate.stride(1), y.stride(0), d, BLOCK=triton.next_power_of_2(d))
++    parts = torch.zeros((min(t, PEAK_SLOTS),), dtype=torch.int32, device=attn.device) if t >= PEAK_ROWS else None
++    _sigmoid_gate_kernel[(t, h)](attn, gate, y, parts, attn.stride(0), attn.stride(1), gate.stride(0), gate.stride(1), y.stride(0),
++                                 1 if parts is None else parts.numel(), d, BLOCK=triton.next_power_of_2(d), HAS_PEAKS=parts is not None)
++    if parts is not None:
++        y._hibana_amax_parts = parts.view(torch.float32)
+     return y
+ 
+ 
+diff --git a/hibana/kernels/gdn_conv_cuda.py b/hibana/kernels/gdn_conv_cuda.py
+new file mode 100644
+index 0000000..204245f
+--- /dev/null
++++ b/hibana/kernels/gdn_conv_cuda.py
+@@ -0,0 +1,39 @@
++"""DeltaNet prefill's causal convolution, SiLU and q/k L2 norm in one CUDA launch (csrc/gdn_conv.cu), compiled on first
++use: the bits of `conv1d.causal_conv1d_fn` followed by `fla.l2norm.l2norm_fwd` on q and k.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import os
++from functools import lru_cache
++from pathlib import Path
++
++import torch
++
++_SRC = Path(__file__).resolve().parent / "csrc" / "gdn_conv.cu"
++
++
++@lru_cache(maxsize=1)
++def module():
++    from torch.utils.cpp_extension import load
++
++    from hibana.engine.config import current
++    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
++    revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
++    return load(name=f"hibana_gdn_conv_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
++
++
++def supported(dim: int, key_dim: int, head_dim: int) -> bool:
++    return head_dim == 128 and key_dim > 0 and key_dim % 256 == 0 and dim % 256 == 0
++
++
++def conv_l2(x: torch.Tensor, weight: torch.Tensor, conv_states: torch.Tensor, cache_indices: torch.Tensor,
++            has_initial_state: torch.Tensor | None, query_start_loc: torch.Tensor, key_dim: int, out: torch.Tensor,
++            eps: float = 1e-6) -> torch.Tensor:
++    """x [T, dim] BF16 (the sequences of query_start_loc end to end), weight [dim, 4], conv_states [slots, dim, 3] read
++    and updated as `causal_conv1d_fn` does. Writes q [T, key_dim] and k [T, key_dim] (each 128-wide head L2-normalized)
++    and v [T, dim - 2 key_dim] contiguously into `out` (T * dim elements) and returns it."""
++    has = has_initial_state if has_initial_state is not None else x.new_empty(0, dtype=torch.bool)
++    return module().conv_l2(x, weight, conv_states, cache_indices.to(torch.int32), has, query_start_loc.to(torch.int32), out,
++                            key_dim, eps)
+diff --git a/hibana/kernels/gdn_prefill.py b/hibana/kernels/gdn_prefill.py
+index 77a7158..d152edc 100644
+--- a/hibana/kernels/gdn_prefill.py
++++ b/hibana/kernels/gdn_prefill.py
+@@ -36,8 +36,10 @@ def backend(q, k, v, state) -> str:
+     return "cute"
+ 
+ 
+-def prefill(*, q, k, v, g, beta, state, plan, triton_kernel=None):
++def prefill(*, q, k, v, g, beta, state, plan, triton_kernel=None, qk_normalized=False):
++    """`qk_normalized`: q and k already hold their head-wise L2 norms (`gdn_conv_cuda`, only for the CuTe backend)."""
+     if backend(q, k, v, state) == "triton":
++        assert not qk_normalized
+         if triton_kernel is None:
+             from hibana.kernels.fla.chunk import chunk_gated_delta_rule as triton_kernel
+         core, _, history = triton_kernel(
+@@ -62,8 +64,8 @@ def prefill(*, q, k, v, g, beta, state, plan, triton_kernel=None):
+     ) if plan.checkpoint_count else None
+     out = torch.empty_like(v[0])
+     delta_rule_prefill_dsl(
+-        out, packed, l2norm_fwd(q.contiguous())[0],
+-        l2norm_fwd(k.contiguous())[0], v[0].contiguous(), packed,
++        out, packed, q[0] if qk_normalized else l2norm_fwd(q.contiguous())[0],
++        k[0] if qk_normalized else l2norm_fwd(k.contiguous())[0], v[0].contiguous(), packed,
+         g[0].exp().contiguous(), beta[0].float().contiguous(),
+         plan.cute_cu_seqlens, q.shape[-1] ** -0.5,
+         state_checkpoints=snapshots,
+diff --git a/hibana/kernels/hyper_prefill.py b/hibana/kernels/hyper_prefill.py
+index cce7ee6..73d6f50 100644
+--- a/hibana/kernels/hyper_prefill.py
++++ b/hibana/kernels/hyper_prefill.py
+@@ -134,15 +134,30 @@ def _up_gate_mean_kernel(A, Wq, WS, Hp, Rstd, Nw, Out, Amax, T, stride_a, stride
+     mm = rm < T
+     mn = rn < H
+     ws = tl.load(WS)
++    # BK columns of K at a time (a pipelined loop), each loaded once for the four streams: each stream's products
++    # accumulate in the same order as one dot over K
++    acc0 = tl.zeros((BM, BN), dtype=tl.float32)
++    acc1 = tl.zeros((BM, BN), dtype=tl.float32)
++    acc2 = tl.zeros((BM, BN), dtype=tl.float32)
++    acc3 = tl.zeros((BM, BN), dtype=tl.float32)
++    for k0 in tl.range(0, K, BK):
++        kk = k0 + tl.arange(0, BK)
++        a = tl.load(A + rm[:, None] * stride_a + kk[None, :], mask=mm[:, None] & (kk[None, :] < K), other=0.0)
++        m = mn[None, :] & (kk[:, None] < K)
++        acc0 = tl.dot(a, tl.load(Wq + rn[None, :] * stride_w + kk[:, None], mask=m, other=0.0).to(tl.bfloat16), acc0)
++        acc1 = tl.dot(a, tl.load(Wq + (H + rn)[None, :] * stride_w + kk[:, None], mask=m, other=0.0).to(tl.bfloat16), acc1)
++        acc2 = tl.dot(a, tl.load(Wq + (2 * H + rn)[None, :] * stride_w + kk[:, None], mask=m, other=0.0).to(tl.bfloat16), acc2)
++        acc3 = tl.dot(a, tl.load(Wq + (3 * H + rn)[None, :] * stride_w + kk[:, None], mask=m, other=0.0).to(tl.bfloat16), acc3)
+     mix = tl.zeros((BM, BN), dtype=tl.float32)
+     for s in tl.static_range(4):
+-        # BK columns of K at a time (a pipelined loop): the products accumulate in the same order as one dot over K
+-        acc = tl.zeros((BM, BN), dtype=tl.float32)
+-        for k0 in tl.range(0, K, BK):
+-            kk = k0 + tl.arange(0, BK)
+-            a = tl.load(A + rm[:, None] * stride_a + kk[None, :], mask=mm[:, None] & (kk[None, :] < K), other=0.0)
+-            w = tl.load(Wq + (s * H + rn)[None, :] * stride_w + kk[:, None], mask=mn[None, :] & (kk[:, None] < K), other=0.0)
+-            acc = tl.dot(a, w.to(tl.bfloat16), acc)
++        if s == 0:
++            acc = acc0
++        elif s == 1:
++            acc = acc1
++        elif s == 2:
++            acc = acc2
++        else:
++            acc = acc3
+         u = (acc * ws).to(tl.bfloat16).to(tl.float32)
+         x = tl.load(Hp + rm[:, None] * stride_h + (s * H + rn)[None, :], mask=mm[:, None] & mn[None, :], other=0.0).to(tl.float32)
+         r = tl.load(Rstd + rm * 4 + s, mask=mm, other=0.0)
+@@ -163,14 +178,13 @@ def up_gate_mean(a: torch.Tensor, up_w: torch.Tensor, up_scale: torch.Tensor, hy
+     -> (mixed, the max |mixed| of each output tile, fp32)."""
+     t, k = a.shape
+     assert up_w.shape == (4 * hidden, k) and a.stride(1) == 1 and up_w.stride(1) == 1
+-    # 32 x 64 tiles, K 64 at a time in three stages (8,192 rows: 1.68 -> 1.30 ms against hoisting all of K;
+-    # larger tiles spill or lose occupancy)
++    # 32 x 64 tiles, K 64 at a time in three stages (larger tiles spill or lose occupancy)
+     bm, bn = 32, 64
+     grid = (triton.cdiv(t, bm), triton.cdiv(hidden, bn))
+     out = torch.empty((t, hidden), dtype=torch.bfloat16, device=a.device)
+     parts = torch.empty((grid[0] * grid[1],), dtype=torch.float32, device=a.device)
+     _up_gate_mean_kernel[grid](a, up_w, up_scale, hyper, rstd, norm, out, parts, t, a.stride(0), up_w.stride(0), hyper.stride(0), out.stride(0),
+-                               hidden, k, BM=bm, BN=bn, BK=64, num_warps=4, num_stages=3)
++                               hidden, k, BM=bm, BN=bn, BK=64, num_warps=8, num_stages=3)
+     return out, parts
+ 
+ 
+diff --git a/hibana/kernels/inkling.py b/hibana/kernels/inkling.py
+index f734d32..5ad3fe2 100644
+--- a/hibana/kernels/inkling.py
++++ b/hibana/kernels/inkling.py
+@@ -122,6 +122,13 @@ def qkv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None,
+     return _module().qkv(x, *_operands(x, weight, first, second, scales))
+ 
+ 
++def qkv_split(x: torch.Tensor, weight: torch.Tensor, first: int, scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """x [M, K] BF16 (5 <= M <= QKV_ROWS) and two stacked E4M3 matrices, rows [0, first) and [first, N) of `weight`,
++    each with its FP32 scale in `scales` [2] -> the bits of `qkv` on each alone, as two contiguous outputs from one
++    launch."""
++    return tuple(_module().qkv_split(x, weight, first, scales))
++
++
+ def combine(down: torch.Tensor, where: torch.Tensor | None, weights: torch.Tensor) -> torch.Tensor:
+     """down [P, H] BF16 with token t's k-th expert output at row where[t, k] (None: at row t topk + k); weights [T, k] FP32
+     -> the weighted sums, BF16 [T, H]."""
+diff --git a/hibana/kernels/qsa/attention.py b/hibana/kernels/qsa/attention.py
+index 5a1f2c3..ba86387 100644
+--- a/hibana/kernels/qsa/attention.py
++++ b/hibana/kernels/qsa/attention.py
+@@ -23,6 +23,8 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from . import sparse_nvfp4
++
+ 
+ # sglang's launch configurations by query rows (its non-H20 table); BLOCK_N sets the summation order.
+ _MAX_GRID_Y = 65535  # CUDA's limit on a grid's second dimension, rows x KV heads here
+@@ -198,6 +200,10 @@ def sparse_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor
+     if scales is not None:
+         ks, vs = scales
+         block_n, warps, stages = next(cfg for limit, cfg in _NVFP4_CONFIGS if rows <= limit)
++        if block_n == 16 and sparse_nvfp4.supported(q, k_pool, v_pool, ks, vs, pages, counts):  # large prefill
++            sparse_nvfp4.load_sparse_nvfp4().attn(q, k_pool, v_pool, ks.view(torch.uint8), vs.view(torch.uint8), pages,
++                                                  counts, out, float(scale))
++            return out
+         _sparse_gqa_nvfp4[(1, rows * kv_heads)](
+             q, k_pool, v_pool, ks, vs, out, pages, counts, scale, pages.shape[-1],
+             q.stride(0), q.stride(1), k_pool.stride(0), k_pool.stride(1), ks.stride(0), ks.stride(1),
+diff --git a/hibana/kernels/qsa/csrc/sparse_nvfp4.cu b/hibana/kernels/qsa/csrc/sparse_nvfp4.cu
+new file mode 100644
+index 0000000..738be41
+--- /dev/null
++++ b/hibana/kernels/qsa/csrc/sparse_nvfp4.cu
+@@ -0,0 +1,303 @@
++// SPDX-License-Identifier: Apache-2.0
++// Sparse attention over the NVFP4 KV pool for large prefill calls (attention._sparse_gqa_nvfp4 with BLOCK_N = 16),
++// bit for bit that kernel's arithmetic: one warp a (row, KV head), the 8 query heads of the group, 16 tokens a step.
++//   S^T = K Q^T and O^T = V^T P^T with m16n8k16, so no lane computes a padding head (the Triton kernel pads 8 heads to 16)
++//   one shared tile holds the step's K decoded to FP16, then V
++// What fixes the result, and is the Triton kernel's: the FP32 chain of the even then the odd columns' products, which
++// 16 of them one instruction sums (the tile's order below), the running max and rescaling per 16 tokens, and the order
++// the 16 probabilities are summed in.
++#include <cuda_runtime.h>
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <cuda_fp8.h>
++#include <math_constants.h>
++#include <tvm/ffi/container/tensor.h>
++#include <tvm/ffi/extra/c_env_api.h>
++#include <tvm/ffi/extra/cuda/device_guard.h>
++#include <tvm/ffi/function.h>
++
++namespace qsa_nvfp4 {
++constexpr int D = 256, G = 8, C = 16;
++constexpr int HROW = 2 * D + 16;  // bytes a decoded FP16 row
++constexpr int TILE = C * HROW;
++
++__device__ __forceinline__ void mma_f16(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++__device__ __forceinline__ void ldsm_x4_trans(uint32_t r[4], const void* smem) {
++  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
++               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
++}
++__device__ __forceinline__ void ldsm_x4(uint32_t r[4], const void* smem) {
++  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
++               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
++}
++__device__ __forceinline__ uint32_t movt(uint32_t x) {
++  uint32_t y;
++  asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(y) : "r"(x));
++  return y;
++}
++__device__ __forceinline__ uint32_t pack_f16(float lo, float hi) {
++  __half2 v = __floats2half2_rn(lo, hi);
++  return *reinterpret_cast<uint32_t*>(&v);
++}
++__device__ __forceinline__ float ex2(float x) {
++  float y;
++  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
++  return y;
++}
++__device__ __forceinline__ float div_full(float x, float y) {
++  float z;
++  asm("div.full.f32 %0, %1, %2;" : "=f"(z) : "f"(x), "f"(y));
++  return z;
++}
++__device__ __forceinline__ void e2m1x8(uint32_t w, uint32_t (&h)[4]) {
++  asm("{\n .reg .b8 b0, b1, b2, b3;\n mov.b32 {b0, b1, b2, b3}, %4;\n"
++      " cvt.rn.f16x2.e2m1x2 %0, b0;\n cvt.rn.f16x2.e2m1x2 %1, b1;\n"
++      " cvt.rn.f16x2.e2m1x2 %2, b2;\n cvt.rn.f16x2.e2m1x2 %3, b3;\n}\n"
++      : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(w));
++}
++__device__ __forceinline__ uint32_t mul_f16x2(uint32_t a, uint32_t b) {
++  uint32_t c;
++  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(c) : "r"(a), "r"(b));
++  return c;
++}
++__device__ __forceinline__ uint32_t sf2(uint32_t byte) {
++  const __half_raw sh = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(byte), __NV_E4M3);
++  return static_cast<uint32_t>(sh.x) | (static_cast<uint32_t>(sh.x) << 16);
++}
++
++
++struct Params {
++  const __nv_bfloat16* q;  // [rows, heads, D]
++  const uint8_t* k;        // [pages, KVH, D / 2]
++  const uint8_t* v;
++  const uint8_t* ksf;      // [pages, KVH, D / 16] E4M3
++  const uint8_t* vsf;
++  const int32_t* pages;    // [rows, width]
++  const int32_t* counts;
++  __nv_bfloat16* out;      // [rows, heads, D]
++  int64_t q_row, q_head, k_page, k_head, sf_page, sf_head, pages_row, out_row, out_head;
++  int width;
++  float scale;
++};
++
++// The Triton kernel's order inside an instruction. Rows of both tiles hold the chunk's tokens permuted, row_of(token):
++// k position 2t+e takes token 4t+e and 8+2t+e takes 4t+2+e (so row g and row g+8 hold tokens T(g) and T(g)+2).
++__device__ __forceinline__ int token_of(int g) { return ((g & 6) << 1) | (g & 1); }  // g < 8
++
++// a chunk's K or V codes: lane l holds dims 16 (l & 15) .. of the tokens 2n + (l >> 4), n < 8
++struct Codes {
++  uint2 codes[C / 2];
++  uint32_t scale[C / 2];
++  __device__ __forceinline__ void load(const Params& p, const uint8_t* base, const uint8_t* sf, const int32_t* row_pages,
++                                       int first_tok) {
++    const int lane = threadIdx.x, blk = lane & 15;
++#pragma unroll
++    for (int n = 0; n < C / 2; ++n) {
++      const int tok = first_tok + 2 * n + (lane >> 4);
++      const int pg = tok < p.width ? row_pages[tok] : -1;
++      codes[n] = make_uint2(0, 0);
++      scale[n] = 0;
++      if (pg >= 0) {
++        codes[n] = *reinterpret_cast<const uint2*>(base + pg * p.k_page + blk * 8);
++        scale[n] = sf[pg * p.sf_page + blk];
++      }
++    }
++  }
++  static __device__ __forceinline__ int row_of(int n) { return ((n & 1) << 3) | (n & 6) | (threadIdx.x >> 4); }
++  // natural dim order
++  __device__ __forceinline__ void decode_v(uint8_t* tile) const {
++    const int blk = threadIdx.x & 15;
++#pragma unroll
++    for (int n = 0; n < C / 2; ++n) {
++      const uint32_t s2 = sf2(scale[n]);
++      uint32_t a[4], b[4];
++      e2m1x8(codes[n].x, a);
++      e2m1x8(codes[n].y, b);
++      uint4* dst = reinterpret_cast<uint4*>(tile + row_of(n) * HROW + blk * 32);
++      dst[0] = make_uint4(mul_f16x2(a[0], s2), mul_f16x2(a[1], s2), mul_f16x2(a[2], s2), mul_f16x2(a[3], s2));
++      dst[1] = make_uint4(mul_f16x2(b[0], s2), mul_f16x2(b[1], s2), mul_f16x2(b[2], s2), mul_f16x2(b[3], s2));
++    }
++  }
++  // even dims, then odd dims. Chain step s = 2P + h reads 16 positions: k position 2t+e is even index 32P + 4t + 2h + e,
++  // 8+2t+e is 32P + 16 + 4t + 2h + e
++  __device__ __forceinline__ void decode_k(uint8_t* tile) const {
++    const int blk = threadIdx.x & 15;
++    const int at = 64 * (blk >> 2) + 8 * (blk & 3);
++#pragma unroll
++    for (int n = 0; n < C / 2; ++n) {
++      const uint32_t s2 = sf2(scale[n]);
++      uint32_t a[4], b[4];
++      e2m1x8(codes[n].x, a);
++      e2m1x8(codes[n].y, b);
++      uint8_t* dst = tile + row_of(n) * HROW + at;
++#pragma unroll
++      for (int h = 0; h < 2; ++h) {
++        uint2 even, odd;
++        even.x = mul_f16x2(__byte_perm(a[2 * h], a[2 * h + 1], 0x5410), s2);
++        even.y = mul_f16x2(__byte_perm(b[2 * h], b[2 * h + 1], 0x5410), s2);
++        odd.x = mul_f16x2(__byte_perm(a[2 * h], a[2 * h + 1], 0x7632), s2);
++        odd.y = mul_f16x2(__byte_perm(b[2 * h], b[2 * h + 1], 0x7632), s2);
++        *reinterpret_cast<uint2*>(dst + 32 * h) = even;
++        *reinterpret_cast<uint2*>(dst + D + 32 * h) = odd;
++      }
++    }
++  }
++};
++
++// 12 blocks a SM: the warps wait on the pool's reads, and more of them in flight hide that
++__global__ void __launch_bounds__(32, 12) attn_kernel(const Params p) {
++  extern __shared__ __align__(16) uint8_t smem[];
++  const int row = blockIdx.x, kvh = blockIdx.y;
++  const int lane = threadIdx.x, g = lane >> 2, t = lane & 3;
++  const int32_t* row_pages = p.pages + row * p.pages_row;
++  const int count = min(p.counts[row], p.width);
++  const int tiles = (count + C - 1) / C;
++  const uint8_t* kbase = p.k + kvh * p.k_head;
++  const uint8_t* vbase = p.v + kvh * p.k_head;
++  const uint8_t* ksf = p.ksf + kvh * p.sf_head;
++  const uint8_t* vsf = p.vsf + kvh * p.sf_head;
++
++  // Q^T B fragments: chain step c (8 even-dim steps, then 8 odd), k positions 2t+e (reg 0) and 8+2t+e (reg 1)
++  uint32_t qb[D / 16][2];
++  {
++    const __nv_bfloat16* src = p.q + row * p.q_row + (kvh * G + g) * p.q_head;
++#pragma unroll
++    for (int c = 0; c < D / 16; ++c) {
++#pragma unroll
++      for (int half = 0; half < 2; ++half) {
++        const int s = c & 7, odd = c >> 3;
++        const int even = 32 * (s >> 1) + 16 * half + 4 * t + 2 * (s & 1);
++        float v[2];
++#pragma unroll
++        for (int e = 0; e < 2; ++e)
++          v[e] = __fmul_rn(__fmul_rn(__bfloat162float(src[2 * (even + e) + odd]), p.scale), 1.4426950408f);
++        qb[c][half] = pack_f16(v[0], v[1]);
++      }
++    }
++  }
++
++  float acc[D / 16][4];  // O^T: m-tile i: dims 16 i + g (regs 0, 1) and + 8 (2, 3) of heads 2t, 2t + 1
++#pragma unroll
++  for (int i = 0; i < D / 16; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
++  float mx0 = -INFINITY, mx1 = -INFINITY, nz0 = 0.f, nz1 = 0.f;
++
++  const uint8_t* ka = smem + ((lane & 7) + ((lane >> 3) & 1) * 8) * HROW + (lane >> 4) * 16;
++  const uint8_t* va = smem + (((lane >> 3) >> 1) * 8 + (lane & 7)) * HROW + ((lane >> 3) & 1) * 16;
++  // this lane's two tokens of a chunk: rows g and g + 8
++  const int ta = token_of(g), tb = ta + 2;
++
++  for (int it = 0; it < tiles; ++it) {
++    const int first_tok = it * C;
++    Codes rk, rv;
++    rk.load(p, kbase, ksf, row_pages, first_tok);
++    __syncwarp();
++    rk.decode_k(smem);
++    __syncwarp();
++    // S^T = K Q^T: one chain a (token, head) over the 16 k-steps
++    float s[4] = {0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++    for (int c = 0; c < D / 16; ++c) {
++      uint32_t a[4];
++      ldsm_x4(a, ka + c * 32);
++      mma_f16(s, a, qb[c][0], qb[c][1]);
++    }
++    const int tok0 = first_tok + ta, tok1 = first_tok + tb;
++    const bool ok0 = tok0 < p.width && row_pages[tok0] >= 0, ok1 = tok1 < p.width && row_pages[tok1] >= 0;
++    if (!ok0) s[0] = s[1] = -INFINITY;
++    if (!ok1) s[2] = s[3] = -INFINITY;
++    float h0 = fmaxf(s[0], s[2]), h1 = fmaxf(s[1], s[3]);
++#pragma unroll
++    for (int d = 4; d < 32; d *= 2) {
++      h0 = fmaxf(h0, __shfl_xor_sync(0xffffffffu, h0, d));
++      h1 = fmaxf(h1, __shfl_xor_sync(0xffffffffu, h1, d));
++    }
++    rv.load(p, vbase, vsf, row_pages, first_tok);
++    const float n0 = fmaxf(mx0, h0), n1 = fmaxf(mx1, h1);
++    const float al0 = ex2(__fsub_rn(mx0, n0)), al1 = ex2(__fsub_rn(mx1, n1));
++    mx0 = n0;
++    mx1 = n1;
++    const float p0 = ex2(__fsub_rn(s[0], n0)), p1 = ex2(__fsub_rn(s[1], n1));
++    const float p2 = ex2(__fsub_rn(s[2], n0)), p3 = ex2(__fsub_rn(s[3], n1));
++    // The sum over the 16 tokens in the Triton kernel's order, (s0 + s2) + (s1 + s3) with
++    // s_u = (p_2u + p_2u+8) + (p_2u+1 + p_2u+9): rows g and g + 8 hold the two sides of those pairs, so reduce each
++    // over g (bit 2 of g first) and add
++    float xa0 = p0, xb0 = p2, xa1 = p1, xb1 = p3;
++#pragma unroll
++    for (int d : {16, 4, 8}) {
++      xa0 = __fadd_rn(xa0, __shfl_xor_sync(0xffffffffu, xa0, d));
++      xb0 = __fadd_rn(xb0, __shfl_xor_sync(0xffffffffu, xb0, d));
++      xa1 = __fadd_rn(xa1, __shfl_xor_sync(0xffffffffu, xa1, d));
++      xb1 = __fadd_rn(xb1, __shfl_xor_sync(0xffffffffu, xb1, d));
++    }
++    nz0 = __fmaf_rn(nz0, al0, __fadd_rn(xa0, xb0));
++    nz1 = __fmaf_rn(nz1, al1, __fadd_rn(xa1, xb1));
++    if (__any_sync(0xffffffffu, al0 != 1.f || al1 != 1.f)) {
++#pragma unroll
++      for (int i = 0; i < D / 16; ++i) {
++        acc[i][0] = __fmul_rn(acc[i][0], al0);
++        acc[i][1] = __fmul_rn(acc[i][1], al1);
++        acc[i][2] = __fmul_rn(acc[i][2], al0);
++        acc[i][3] = __fmul_rn(acc[i][3], al1);
++      }
++    }
++    const uint32_t b0 = movt(pack_f16(p0, p1)), b1 = movt(pack_f16(p2, p3));
++    // O^T += V^T P^T
++    __syncwarp();
++    rv.decode_v(smem);
++    __syncwarp();
++#pragma unroll
++    for (int i = 0; i < D / 16; ++i) {
++      uint32_t a[4];
++      ldsm_x4_trans(a, va + i * 32);
++      mma_f16(acc[i], a, b0, b1);
++    }
++    __syncwarp();
++  }
++  const int64_t at = row * p.out_row + static_cast<int64_t>(kvh * G + 2 * t) * p.out_head + g;
++#pragma unroll
++  for (int i = 0; i < D / 16; ++i) {
++    const float v0 = div_full(acc[i][0], nz0), v1 = div_full(acc[i][1], nz1);
++    const float v2 = div_full(acc[i][2], nz0), v3 = div_full(acc[i][3], nz1);
++    __nv_bfloat16* dst = p.out + at;
++    dst[16 * i] = __float2bfloat16_rn(v0); dst[16 * i + p.out_head] = __float2bfloat16_rn(v1);
++    dst[16 * i + 8] = __float2bfloat16_rn(v2); dst[16 * i + 8 + p.out_head] = __float2bfloat16_rn(v3);
++  }
++}
++
++void attn(tvm::ffi::TensorView q, tvm::ffi::TensorView k, tvm::ffi::TensorView v, tvm::ffi::TensorView ksf,
++          tvm::ffi::TensorView vsf, tvm::ffi::TensorView pages, tvm::ffi::TensorView counts, tvm::ffi::TensorView out,
++          double scale) {
++  const auto dev = q.device();
++  tvm::ffi::CUDADeviceGuard guard(dev.device_id);
++  auto stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(dev.device_type, dev.device_id));
++  Params p;
++  p.q = static_cast<const __nv_bfloat16*>(q.data_ptr());
++  p.k = static_cast<const uint8_t*>(k.data_ptr());
++  p.v = static_cast<const uint8_t*>(v.data_ptr());
++  p.ksf = static_cast<const uint8_t*>(ksf.data_ptr());
++  p.vsf = static_cast<const uint8_t*>(vsf.data_ptr());
++  p.pages = static_cast<const int32_t*>(pages.data_ptr());
++  p.counts = static_cast<const int32_t*>(counts.data_ptr());
++  p.out = static_cast<__nv_bfloat16*>(out.data_ptr());
++  p.q_row = q.stride(0); p.q_head = q.stride(1);
++  p.k_page = k.stride(0); p.k_head = k.stride(1);
++  p.sf_page = ksf.stride(0); p.sf_head = ksf.stride(1);
++  p.pages_row = pages.stride(0);
++  p.out_row = out.stride(0); p.out_head = out.stride(1);
++  p.width = static_cast<int>(pages.size(1));
++  p.scale = static_cast<float>(scale);
++  const int rows = static_cast<int>(q.size(0)), kvh = static_cast<int>(k.size(1));
++  if (!rows) return;
++  attn_kernel<<<dim3(rows, kvh), 32, TILE, stream>>>(p);
++  auto error = cudaGetLastError();
++  TVM_FFI_ICHECK(error == cudaSuccess) << cudaGetErrorString(error);
++}
++}  // namespace qsa_nvfp4
++TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn, qsa_nvfp4::attn);
+diff --git a/hibana/kernels/qsa/score_exact.py b/hibana/kernels/qsa/score_exact.py
+index 76fdba5..963d719 100644
+--- a/hibana/kernels/qsa/score_exact.py
++++ b/hibana/kernels/qsa/score_exact.py
+@@ -43,6 +43,13 @@ def _tiles(segments, a: int, b: int) -> list[int]:
+     return out
+ 
+ 
++# Rows a score launch at least. A launch is a block per 64 rows and group tiles: with the caller's 256 rows and 8 group
++# tiles a block, 16 blocks scored 8192 rows and most SMs idled (3.5 -> 0.85 ms a layer). The score buffer is rows x
++# gcap FP32, 8 MB at 8192 rows and 42 MB at gcap 10240. Each score is the same whatever block computes it.
++_LAUNCH_ROWS = 1024
++_BLOCK_TILES = 1  # group tiles a block
++
++
+ def select_exact(q: torch.Tensor, aux: torch.Tensor, table: torch.Tensor, base: torch.Tensor, positions: torch.Tensor,
+                  gcap: int, scale: float, segments: list[int], chunk: int = 256) -> tuple[torch.Tensor, torch.Tensor]:
+     """`selection.select_pages(q, aux, table, base, positions, 4, 2048, gcap, scale)` with the same result. `segments`:
+@@ -56,7 +63,7 @@ def select_exact(q: torch.Tensor, aux: torch.Tensor, table: torch.Tensor, base:
+     table = table.to(torch.int32).contiguous()
+     base32 = base.to(torch.int32).contiguous()
+     base64, positions = base.to(torch.int64).contiguous(), positions.to(torch.int64).contiguous()
+-    step = min(rows, chunk)
++    step = min(rows, max(chunk, _LAUNCH_ROWS))
+     scores = torch.empty((step, max(gcap, 1)), dtype=torch.float32, device=device)
+     starts = range(0, rows, step)
+     tiles = [_tiles(segments, a, min(rows, a + step)) for a in starts]
+@@ -68,6 +75,6 @@ def select_exact(q: torch.Tensor, aux: torch.Tensor, table: torch.Tensor, base:
+         b = min(rows, a + step)
+         s = scores[: b - a]
+         module.score(q[a:b], aux, table, base32[a:b], positions[a:b], tiles[offsets[i]:offsets[i + 1]], s[:, :gcap],
+-                     scale, 8)
++                     scale, _BLOCK_TILES)
+         module.topk_pages_long(s[:, :gcap], table, base64[a:b], positions[a:b], pages[a:b], counts[a:b])
+     return pages, counts
+diff --git a/hibana/kernels/qsa/sparse_nvfp4.py b/hibana/kernels/qsa/sparse_nvfp4.py
+new file mode 100644
+index 0000000..5f6ed5b
+--- /dev/null
++++ b/hibana/kernels/qsa/sparse_nvfp4.py
+@@ -0,0 +1,40 @@
++# SPDX-License-Identifier: Apache-2.0
++"""`attention._sparse_gqa_nvfp4`'s large-prefill case (BLOCK_N = 16) as CUDA for SM121, bit for bit.
++
++The Triton kernel pads the 8 query heads of a KV head to the 16 rows of a tensor-core instruction and keeps few blocks
++on an SM; `csrc/sparse_nvfp4.cu` computes the 8 alone. 13.5 -> 9.0 ms a layer at 8192 rows on GB10.
++"""
++import os
++from functools import lru_cache
++from pathlib import Path
++
++import torch
++
++
++@lru_cache(maxsize=None)
++def load_sparse_nvfp4():
++    """Compiled on the first large prefill (never inside a capture), for sm_121a: the E2M1 conversion needs it."""
++    import tvm_ffi.cpp
++    arch = os.environ.get("TVM_FFI_CUDA_ARCH_LIST")
++    os.environ["TVM_FFI_CUDA_ARCH_LIST"] = "12.1a"
++    try:
++        return tvm_ffi.cpp.load("qsa_sparse_nvfp4", sources=str(Path(__file__).parent / "csrc/sparse_nvfp4.cu"),
++                                extra_cuda_cflags=["-std=c++20", "-O3", "--fmad=false"])
++    finally:
++        if arch is None:
++            del os.environ["TVM_FFI_CUDA_ARCH_LIST"]
++        else:
++            os.environ["TVM_FFI_CUDA_ARCH_LIST"] = arch
++
++
++def supported(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor, ks: torch.Tensor, vs: torch.Tensor,
++              pages: torch.Tensor, counts: torch.Tensor) -> bool:
++    """8 query heads a KV head of dimension 256, one stride for K and V, K and V rows on 8 bytes."""
++    return (q.is_cuda and q.dtype == torch.bfloat16 and q.ndim == 3 and k_pool.ndim == 3
++            and q.shape[1] == 8 * k_pool.shape[1] and q.shape[2] == 256 and k_pool.shape[2] == 128
++            and k_pool.dtype == v_pool.dtype == torch.uint8 and ks.dtype == vs.dtype == torch.float8_e4m3fn
++            and ks.shape[1:] == (k_pool.shape[1], 16) and pages.dtype == counts.dtype == torch.int32
++            and q.stride(2) == k_pool.stride(2) == ks.stride(2) == pages.stride(1) == counts.stride(0) == 1
++            and v_pool.stride() == k_pool.stride() and vs.stride() == ks.stride()
++            and (k_pool.data_ptr() | v_pool.data_ptr() | k_pool.stride(0) | k_pool.stride(1)) % 8 == 0
++            and torch.cuda.get_device_capability(q.device) == (12, 1))
+diff --git a/hibana/model/flashnext/gdn.py b/hibana/model/flashnext/gdn.py
+index e6faf82..dc94306 100644
+--- a/hibana/model/flashnext/gdn.py
++++ b/hibana/model/flashnext/gdn.py
+@@ -9,6 +9,7 @@ import torch
+ _SIDE_FIX = __import__("os").environ.get("HIBANA_GDN_SIDE_FIX", "0") == "1"
+ 
+ from hibana.kernels.fla.layernorm_gated import rms_norm_gated
++from hibana.kernels.flashnext_fused import PEAK_ROWS
+ from hibana.model.flashnext.linear import TrunkLinear
+ from hibana.model.gdn import GatedDeltaNet
+ from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
+@@ -48,6 +49,7 @@ class FlashNextGdn(GatedDeltaNet):
+         self.dt_bias = v_heads(w.get(f"{prefix}.dt_bias")).to(device).contiguous()
+         self.norm_weight = w.get(f"{prefix}.norm.weight").to(device).repeat(self.num_v_heads).contiguous()
+         self.out = TrunkLinear.load(w, [f"{prefix}.out_proj.weight"], device, precision, ROW_PARALLEL)
++        self._qkvz = self._stack_qkv_z()
+         self._scratch_conv = None
+         self._scratch_ssm = None
+         self._ev_fork = torch.cuda.Event() if device.type == "cuda" else None
+@@ -78,6 +80,30 @@ class FlashNextGdn(GatedDeltaNet):
+             return ba.split([self.num_v_heads, self.num_v_heads], dim=-1)
+         return super()._project_ba(x)
+ 
++    def _stack_qkv_z(self):
++        """The FP8 in_qkv and in_z read the same x: their weights in one tensor (each a view of its rows, no extra
++        memory) with both scales, for the one launch a decode call makes of them (`inkling.qkv_split`)."""
++        parts = (self.in_qkv, self.in_z)
++        if any(p is None or p.scale is None or p.nvfp4 is not None or p.in_features % 256 or p.out_features % 16 for p in parts):
++            return None
++        joint = torch.cat([p.weight for p in parts]).contiguous()
++        for p, view in zip(parts, joint.split([p.out_features for p in parts])):
++            p.weight = view
++        return joint, torch.cat([p.scale.reshape(1) for p in parts]).contiguous()
++
++    def _project_qkv_z(self, x: torch.Tensor, rows: int):
++        """(in_qkv(x), in_z(x)) from one launch for the calls `TrunkLinear` gives `inkling.qkv` (each output row's
++        arithmetic is the same), else None."""
++        from hibana.engine.config import current
++        from hibana.model.flashnext.linear import GEMV_MAX_ROWS
++        if not (self._qkvz is not None and current().trunk_tc_rows >= rows > GEMV_MAX_ROWS and x.is_cuda
++                and x.dtype == torch.bfloat16 and not self.in_qkv._uses_w3(rows) and not self.in_z._uses_w3(rows)):
++            return None
++        from hibana.kernels import inkling
++        joint, scales = self._qkvz
++        qkv, z = inkling.qkv_split(x.reshape(rows, -1).contiguous(), joint, self.in_qkv.out_features, scales)
++        return qkv.reshape(*x.shape[:-1], qkv.shape[-1]), z.reshape(*x.shape[:-1], z.shape[-1])
++
+     def _project(self, x: torch.Tensor, x_q: torch.Tensor | None = None):
+         rows = x.reshape(-1, x.shape[-1]).shape[0]
+         if self.in_qkvz is not None and x.is_cuda and rows <= 16 and self._ev_fork is not None:
+@@ -101,8 +127,11 @@ class FlashNextGdn(GatedDeltaNet):
+                 mixed_qkv, z = self.in_qkvz.split2(x, self.conv_dim, self.value_dim)
+                 main_stream.wait_event(self._ev_join)
+                 return mixed_qkv, z, b, a
++        joint = self._project_qkv_z(x, rows)
+         if self.in_qkvz is not None:
+             mixed_qkv, z = self.in_qkvz.split2(x, self.conv_dim, self.value_dim)
++        elif joint is not None:
++            mixed_qkv, z = joint
+         elif self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows):
+             # both 3-bit copies read the same input: quantize it once (the bits each call's own quantization gives)
+             from hibana.kernels import w3
+@@ -134,5 +163,6 @@ class FlashNextGdn(GatedDeltaNet):
+         core = rms_norm_gated(
+             x=core.reshape(t, self.value_dim), weight=self.norm_weight, z=z.reshape(t, self.value_dim),
+             eps=self.eps, group_size=self.head_v_dim, activation=self.gate_activation,
++            peaks=t >= PEAK_ROWS and not verify,
+         )
+         return self.out(core)
+diff --git a/hibana/model/flashnext/indexer.py b/hibana/model/flashnext/indexer.py
+index e294b13..f787453 100644
+--- a/hibana/model/flashnext/indexer.py
++++ b/hibana/model/flashnext/indexer.py
+@@ -108,7 +108,7 @@ class FlashNextIndexer:
+             return None
+         # scores and top-k in chunks of 256 rows (a bounded score buffer); the queries' norm and rotation, and the
+         # selection after the top-k, for every row at once (row by row the same bits)
+-        # (eager prefill on SM121: the same selection from faster kernels, `kernels/qsa/score_exact.py`)
++        # (eager prefill on SM121: the same selection from faster kernels in larger chunks, `kernels/qsa/score_exact.py`)
+         segments = [n for _, n, _ in ctx.extras.qsa_seqs] if getattr(ctx, "mode", None) == "prefill" else None
+         return self.select(qk, ctx.positions, aux, plan["table"], plan["base"], plan["gcap"], chunk=256, segments=segments,
+                            rope=ctx.rope_positions)
+diff --git a/hibana/model/gdn.py b/hibana/model/gdn.py
+index 19c1455..0014d27 100644
+--- a/hibana/model/gdn.py
++++ b/hibana/model/gdn.py
+@@ -26,7 +26,8 @@ from hibana.kernels.ssm_window import materialize, quantize, window_commit, wind
+ from hibana.kernels.verify_conv import verify_convolve
+ from hibana.cache.state_pool import CONV_STATE_LEN
+ from hibana.model.gdn_plan import prepare_gdn_prefill
+-from hibana.kernels.gdn_prefill import prefill as gdn_prefill
++from hibana.kernels import gdn_conv_cuda
++from hibana.kernels.gdn_prefill import backend as gdn_prefill_backend, prefill as gdn_prefill
+ from hibana.engine.upload import upload
+ from hibana.weights.modelopt import Fp8Linear, load_fp8_linear
+ from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
+@@ -151,26 +152,39 @@ class GatedDeltaNet:
+         for slot, end, _ in plan.checkpoints:
+             conv_states[slot] = mixed_qkv[end - CONV_STATE_LEN:end].transpose(0, 1)
+         # The convolution writes q, k and v as contiguous blocks: the delta rule reads them without copies.
+-        packed = causal_conv1d_fn(
+-            mixed_qkv.transpose(0, 1),
+-            self.conv_weight,
+-            activation="silu",
+-            conv_states=conv_states,
+-            has_initial_state=plan.has_initial_state,
+-            cache_indices=plan.cache_indices,
+-            query_start_loc=plan.query_start_loc,
+-            seq_lens_cpu=plan.seq_lens,
+-            key_dim=self.key_dim,
+-        ).transpose(0, 1).view(-1)
+         qk = t * self.key_dim
+-        q = packed[:qk].view(1, t, self.num_k_heads, self.head_k_dim)
+-        k = packed[qk:2 * qk].view(1, t, self.num_k_heads, self.head_k_dim)
+-        v = packed[2 * qk:].view(1, t, self.num_v_heads, self.head_v_dim)
++
++        def blocks(flat):
++            return (flat[:qk].view(1, t, self.num_k_heads, self.head_k_dim),
++                    flat[qk:2 * qk].view(1, t, self.num_k_heads, self.head_k_dim),
++                    flat[2 * qk:].view(1, t, self.num_v_heads, self.head_v_dim))
++
++        # An FP32 pool on the CuTe delta rule: one kernel convolves and L2-normalizes q and k.
++        fused = (window is None and mixed_qkv.is_contiguous()
++                 and gdn_conv_cuda.supported(mixed_qkv.shape[1], self.key_dim, self.head_k_dim)
++                 and gdn_prefill_backend(*blocks(mixed_qkv.view(-1)), ssm_states) == "cute")
++        if fused:
++            packed = gdn_conv_cuda.conv_l2(mixed_qkv, self.conv_weight, conv_states, plan.cache_indices,
++                                           plan.has_initial_state, plan.query_start_loc, self.key_dim,
++                                           out=torch.empty_like(mixed_qkv))
++            q, k, v = blocks(packed.view(-1))
++        else:
++            q, k, v = blocks(causal_conv1d_fn(
++                mixed_qkv.transpose(0, 1),
++                self.conv_weight,
++                activation="silu",
++                conv_states=conv_states,
++                has_initial_state=plan.has_initial_state,
++                cache_indices=plan.cache_indices,
++                query_start_loc=plan.query_start_loc,
++                seq_lens_cpu=plan.seq_lens,
++                key_dim=self.key_dim,
++            ).transpose(0, 1).view(-1))
+         g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
+         if window is None:
+             return gdn_prefill(
+                 q=q, k=k, v=v, g=g, beta=beta,
+-                state=ssm_states, plan=plan, triton_kernel=chunk_gated_delta_rule,
++                state=ssm_states, plan=plan, triton_kernel=chunk_gated_delta_rule, qk_normalized=fused,
+             )
+         # The quantized window uses the Triton prefill: its packed
+         # FP32 scratch slots and entering-chunk snapshots have separate indices
+diff --git a/tests/gpu/test_gdn_conv.py b/tests/gpu/test_gdn_conv.py
+new file mode 100644
+index 0000000..51dc9a3
+--- /dev/null
++++ b/tests/gpu/test_gdn_conv.py
+@@ -0,0 +1,32 @@
++"""The one-launch conv + SiLU + q/k L2 norm gives the bits of the conv kernel followed by `l2norm_fwd`, states included."""
++
++import pytest
++import torch
++
++
++@pytest.mark.parametrize("lens", [[1], [2, 5], [1023], [2048], [5, 300, 1], [1024, 3000]])
++@torch.inference_mode()
++def test_equals_conv_then_l2norm(lens):
++    from hibana.kernels import gdn_conv_cuda
++    from hibana.kernels.conv1d import causal_conv1d_fn
++    from hibana.kernels.fla.l2norm import l2norm_fwd
++    torch.manual_seed(len(lens))
++    key, value = 2048, 4096
++    dim, t = 2 * key + value, sum(lens)
++    x = torch.randn(t, dim, device="cuda", dtype=torch.bfloat16)
++    weight = torch.randn(dim, 4, device="cuda", dtype=torch.bfloat16) * 0.3
++    cache = torch.arange(len(lens), dtype=torch.int32, device="cuda")
++    starts = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device="cuda")
++    initial = torch.tensor([i % 2 == 0 for i in range(len(lens))], device="cuda")
++    saved = torch.randn(len(lens), dim, 3, device="cuda", dtype=torch.bfloat16)
++
++    states = saved.clone()
++    ref = causal_conv1d_fn(x.transpose(0, 1), weight, conv_states=states, has_initial_state=initial, cache_indices=cache,
++                           query_start_loc=starts, seq_lens_cpu=lens, activation="silu", key_dim=key).transpose(0, 1).reshape(-1)
++    heads = lambda flat: l2norm_fwd(flat.view(1, t, key // 128, 128).contiguous()).reshape(-1)
++    want = torch.cat([heads(ref[:t * key]), heads(ref[t * key:2 * t * key]), ref[2 * t * key:]])
++
++    new_states = saved.clone()
++    out = gdn_conv_cuda.conv_l2(x, weight, new_states, cache, initial, starts, key, out=torch.empty_like(x))
++    assert torch.equal(out.reshape(-1), want)
++    assert torch.equal(new_states, states)

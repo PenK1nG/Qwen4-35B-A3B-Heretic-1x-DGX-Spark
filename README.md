@@ -3,9 +3,9 @@
 **English** · [中文](README.zh-CN.md)
 
 Serve [Qwen4-35B-A3B-Uncensored-Heretic-v2](https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2)
-from a single NVIDIA DGX Spark through an OpenAI-compatible API, at **91–277 tok/s decode for one request** (mean 142 on
-four test prompts), **about 1,000 tok/s in total across 128 requests** and **about 6,000 tok/s prefill**, with tool
-calling and thinking. The default configuration [does not trade accuracy for speed](#accuracy).
+from a single NVIDIA DGX Spark through an OpenAI-compatible API, at **89–283 tok/s decode for one request** (mean about
+140 on four test prompts), **about 1,000 tok/s in total across 128 requests** and **6,500–7,000 tok/s prefill**, with
+tool calling and thinking. The default configuration [does not trade accuracy for speed](#accuracy).
 
 - **Engine:** [Hibana](https://github.com/sharar-project/hibana) (GB10-specific CUDA kernels), the
   [prestonlogan fork](https://github.com/prestonlogan/hibana) at a pinned commit.
@@ -20,35 +20,42 @@ No model weights are stored in this repository, and nothing needs root.
 
 ## Performance
 
-One Spark, default configuration ([`config/hibana.env`](config/hibana.env)): indistinguishable from the checkpoint's own
-precision in the test under [Accuracy](#accuracy).
+One Spark, default configuration ([`config/hibana.env`](config/hibana.env)), engine with this repository's
+[kernel changes](docs/kernels.md): indistinguishable from the checkpoint's own precision in the test under
+[Accuracy](#accuracy).
 
 **One request**, decode in tok/s, temperature 0, 700 tokens per prompt ([`tools/bench.py`](tools/bench.py)):
 
 | Prompt | llama.cpp (GGUF Q4_K_XL) | **Hibana, default** | Hibana, [speed profile](#speed-profile) (loses accuracy) |
 | --- | --- | --- | --- |
-| Write code | 85 | **112** | 161 |
-| Rename in a file (mostly repeats the input) | 180 | **267–277** | 501 |
-| Essay, English | 79 | **96** | 121 |
-| Long answer, Chinese | 79 | **91** | 128 |
-| Mean | 106 | **142** | 228 |
+| Write code | 85 | **105** | 161 |
+| Rename in a file (mostly repeats the input) | 180 | **267–283** | 501 |
+| Essay, English | 79 | **94** | 121 |
+| Long answer, Chinese | 79 | **89** | 128 |
+| Mean | 106 | **139–143** | 228 |
 
-Over 1,500 tokens, wall clock for the whole request (default): code 109 / Chinese 91 at temperature 0, and 112 / 93 at
-temperature 0.7. **Plain long answers decode slightly below 100 tok/s for a single request.**
+The speed-profile column was measured on the stock engine. `bench.py` readings differ by several percent between
+sessions; [compare engines only within one session](docs/results.md#hibana-with-the-kernel-changes-default-configuration).
+
+Over 1,500 tokens, wall clock for the whole request (default): code 110 / Chinese 92 at temperature 0, and 110–121 /
+92–93 at temperature 0.7. **Plain long answers decode slightly below 100 tok/s for a single request.**
 
 **Concurrent requests**, default, 400 tokens each ([`tools/concurrency.py`](tools/concurrency.py)):
 
 | Requests at once | 1 | 4 | 8 | 16 | 32 | 64 | 128 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Total tok/s | 92 | 233 | 301 | 469 | 638 | 798 | **1,034** |
-| Median per request | 94 | 63 | 45 | 34 | 23 | 14 | 9 |
+| Total tok/s | 92 | 238 | 348 | 488 | 640 | 784 | **1,033** |
+| Median per request | 94 | 63 | 47 | 34 | 22 | 14 | 9 |
 
 Draft depth by batch size is what matters here: at 64 requests, 7 drafts a step give 512 tok/s and 3 give about 800.
 
-| Cold prefill, prompt tokens | 2,791 | 9,999 | 37,588 | 113,994 |
+| Cold prefill, prompt tokens | 2,045 | 7,564 | 29,873 | 101,408 |
 | --- | --- | --- | --- | --- |
-| Time to first token | 0.47 s | 1.61 s | 5.9 s | 19.0 s |
-| tok/s | 5,974 | 6,219 | 6,332 | 6,001 |
+| Time to first token | 0.31 s | 1.07 s | 4.3 s | 15.6 s |
+| tok/s | 6,505 | 7,081 | 6,908 | 6,480 |
+| tok/s, stock engine, same requests | 6,387 | 6,546 | 6,404 | 6,112 |
+
+Medians of repeated requests. The first long prompt after a start can take a second or two longer.
 
 Every run is in [docs/results.md](docs/results.md).
 
@@ -90,12 +97,13 @@ Measured on the Spark: 253 GB/s of GPU memory bandwidth; matrix multiply peaks o
 | --- | --- | --- | --- |
 | One request, no drafting | 61 tok/s | 86 (2.93 GB read per step) | memory bandwidth |
 | 64 requests, no drafting | 560 tok/s | about 900 (about 18 GB per step, nearly all experts) | memory bandwidth |
-| Prefill | about 6,000 tok/s | over 14,000 (about 5.6 GFLOP a token, at the BF16 peak) | engine overhead |
+| Prefill | 6,500–7,000 tok/s | over 14,000 (about 5.6 GFLOP a token, at the BF16 peak) | engine overhead |
 
 Decode runs at 60-70% of the bandwidth ceiling, and drafting lifts a single request above the no-drafting ceiling.
-Prefill has the largest gap: in an 8,192-token prefill matrix multiplies are only about 30% of GPU time; the rest is
-hyper-connection combine and norm (18%), sparse attention (15%), expert gather and scatter (13%), and DeltaNet norms,
-convolution and recurrence (11%). Closing it means rewriting engine kernels, which this repository does not do.
+Prefill has the largest gap: in an 8,192-token prefill matrix multiplies are about a third of GPU time; the rest is
+hyper-connection combine and norm (20%), expert gather, activation and combine (15%), sparse attention (11%) and
+DeltaNet norms, convolution and recurrence (10%). [Rewriting some of those kernels](docs/kernels.md) bought 2–8%.
+What remains is spread over many kernels, several of which already move data at close to the memory bandwidth.
 
 ## Requirements
 
@@ -155,7 +163,8 @@ ssh -N -L 18080:127.0.0.1:18080 you@your-spark
 
 ## What the steps do
 
-**`install.sh`** clones Hibana at commit `4073e1f` and installs [`requirements.txt`](requirements.txt), the exact versions
+**`install.sh`** clones Hibana at commit `4073e1f`, applies this repository's [kernel changes](docs/kernels.md)
+(`KERNEL_PATCH=0` skips them) and installs [`requirements.txt`](requirements.txt), the exact versions
 measured, with `--no-deps`: torch 2.13 declares `triton==3.7.1` while Hibana pins 3.8.0, so a resolver refuses the set.
 Hibana compiles CUDA kernels against Python's headers; if the system has none, the script unpacks them without root.
 
@@ -211,6 +220,7 @@ Everything large goes under `WORK` (default `~/qwen4-spark`); removing that dire
 | `HF_ENDPOINT` | `https://huggingface.co` | a Hugging Face mirror (for the changed tensors) |
 | `PIP_ARGS` | PyTorch's cu130 index | replaces pip's extra index, e.g. a mirror or `--no-index --find-links DIR` |
 | `HIBANA_URL` | the fork on GitHub | a local clone or git bundle of it |
+| `KERNEL_PATCH` | `1` | `install.sh` applies [the kernel changes](docs/kernels.md); `0` installs the stock engine |
 | `MAX_JOBS` | up to 12 (prebuild), 4 (start) | compilers at once, 3–5 GB each |
 
 Engine settings are in [`config/hibana.env`](config/hibana.env); a variable set in the shell overrides the file.
@@ -253,6 +263,8 @@ Engine settings are in [`config/hibana.env`](config/hibana.env); a variable set 
   `fetch_modelscope.py` checked base shards already on disk and downloaded only the small files; the large shards
   themselves had come from ModelScope earlier. `llamacpp/serve.sh` carries the measured flags but was not run as committed.
 - Long-running stability. Hibana is young (alpha) software.
+- Under concurrency, temperature 0 outputs can differ from one server start to the next (the stock engine does this
+  too; a single request repeats).
 - Model quality: no benchmark scores. Checked were the comparison under [Accuracy](#accuracy), an exact-edit test, a
   tool call, and the quantizer comparison above.
 - The default configuration was measured on the existing installation; the from-scratch run of these scripts used the

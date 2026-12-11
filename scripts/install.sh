@@ -8,6 +8,15 @@ mkdir -p "$WORK"
 
 if [ ! -d "$HIBANA_DIR/.git" ]; then git clone "$HIBANA_URL" "$HIBANA_DIR"; fi
 git -C "$HIBANA_DIR" checkout -q "$HIBANA_REV"
+# this repository's kernel changes (docs/kernels.md). KERNEL_PATCH=0 keeps the stock engine; to take the patch out of
+# a tree that has it:  git -C "$HIBANA_DIR" apply -R "$REPO/patches/hibana-kernels.patch"
+if [ "${KERNEL_PATCH:-1}" = 1 ]; then
+  if git -C "$HIBANA_DIR" apply --reverse --check "$REPO/patches/hibana-kernels.patch" 2>/dev/null; then
+    echo "kernel patch already applied"
+  else
+    git -C "$HIBANA_DIR" apply "$REPO/patches/hibana-kernels.patch"
+  fi
+fi
 
 [ -d "$VENV" ] || python3 -m venv "$VENV"
 # --no-deps: torch 2.13 declares triton==3.7.1 while Hibana pins 3.8.0, so a dependency resolver refuses the set.

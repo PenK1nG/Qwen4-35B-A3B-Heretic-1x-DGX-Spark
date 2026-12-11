@@ -3,7 +3,11 @@ Copyright 2026 PenK1nG
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-This repository contains scripts, settings and measurements only. It contains no model weights and no engine code.
+This repository contains scripts, settings, measurements and a patch to the engine. It contains no model weights.
+
+patches/hibana-kernels.patch modifies Hibana (Apache-2.0, see the engine's LICENSE and THIRD_PARTY_NOTICES.md) at
+commit 4073e1ff7abb5bf0632420f66b09fe9a9e75f5a0; its changes are listed in docs/kernels.md.
+
 The scripts download the following, each under its own license:
 
 - Qwen4-35B-A3B by the Qwen team, Alibaba Cloud (Apache-2.0)
