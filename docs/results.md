@@ -126,6 +126,23 @@ Other drafting settings at one request, 28 prompts x 256 tokens (101.6 tok/s as 
 prompt lookup the same on these prompts. The MTP head starts only with prompt lookup off: 1 / 16 / 128 requests gave 98 /
 481 / 1,083 tok/s, close to DFlash2, which keeps the fast file edits.
 
+### Deeper drafts and an 8-bit recurrent state under load
+
+Measured in process, the patched engine built as the server builds it, with every request still decoding (so these rates
+are higher than the server's concurrency table, which counts the whole run).
+
+| | 64 requests | 128 requests |
+| --- | --- | --- |
+| Configured: draft depth up to 3, FP32 state | 1,154 tok/s | 1,491 tok/s |
+| Draft depth up to 6 | 1,023 | 1,219 |
+| Draft depth up to 12 | 719 | 916 |
+| `HIBANA_SSM_STATE=int8` | 1,448 | 2,018 |
+
+Deeper drafts raised the tokens accepted a step only from 2.8 to 3.1–3.2, while every request in a forward is padded to
+the deepest draft. The 8-bit state is faster under load, about the same for one request, and lossy: on the 28 prompts of
+[Accuracy](#accuracy-against-the-checkpoints-own-precision), top-1 agreement with the reference fell from 92.21% to
+90.93% (NLL 0.249 to 0.277), and on six prompts of 2,000 to 16,000 tokens from 91.02% to 90.04%. It is left off.
+
 ## Hibana with the kernel changes (default configuration)
 
 The server restarted for each engine and sent the same requests. Prefill is the median of repeated cold prompts in
@@ -187,7 +204,8 @@ CUTLASS). Weight bytes read per decode token: BF16 trunk 5.20 GB, FP8 2.93, NVFP
 An 8,192-token prefill (default configuration, 1.20 s of kernel time, GPU 99% busy): matrix multiplies about 30%,
 hyper-connection combine and mean 18%, sparse attention 15%, expert routing, gather and scatter 13%, DeltaNet norms,
 convolution and recurrence 11%. With the [kernel changes](kernels.md) (1.11 s): trunk matrix multiplies 19%, routed
-experts 29% (half of it their grouped multiply), hyper-connection 20%, sparse attention 11%, DeltaNet 10%.
+experts 29% (half of it their grouped multiply), hyper-connection 20%, sparse attention 11%, DeltaNet 10%
+([by kernel](kernels.md#where-the-time-still-goes)).
 
 ## Hibana with 3-bit experts: a speed probe, not a Heretic result
 

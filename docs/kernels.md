@@ -63,9 +63,26 @@ checks go through.
   6,932 tok/s, 8,192 (the engine's) 7,229, 16,384 7,252, one forward of 32,768 7,046. Left at 8,192.
 - **Other tile shapes, or reading the streams first, in the hyper-connection up projection:** same output bits, none
   faster than the kernel as it is (0.885 ms a call alone on the GPU; reading its inputs takes about 0.68 ms).
+- **Two kernels at once.** BF16 matrix multiplies and 256 MiB elementwise passes launched on two streams took 27.2 ms
+  against 27.5 ms one after the other; with the GPU's 48 SMs split between the streams (green contexts), 33.5 ms (32 + 16)
+  and 29.6 ms (40 + 8). So running the layers of two chunks side by side was not built.
 
 ## Where the time still goes
 
-In the patched 8,192-token prefill, roughly: routed experts (grouped matrix multiply, gather, activation, combine) 29%,
-hyper-connection combine and gate-mean 20%, trunk matrix multiplies 19%, sparse attention 11%, DeltaNet norms,
-convolution and recurrence 10%. The expert path is the largest single target.
+One 8,192-token prefill chunk of the patched engine took 1,118 ms, 1,106 ms of it kernel time, with the GPU busy for
+1,104 ms. The engine's own dispatch costs next to nothing; what is left is in the kernels.
+
+| Part | ms | How close it is to the hardware |
+| --- | --- | --- |
+| Routed experts: grouped NVFP4 matrix multiply (FlashInfer) | 156 | about 106 TFLOPS; reading the weights once would take 50 ms |
+| Routed experts: gathering inputs, activation, weighted sum, shared-expert combine | 162 | mostly moving data, near memory bandwidth |
+| Hyper-connections: combine and norm | 123 | at memory bandwidth |
+| Hyper-connections: down projection, up projection and gate mean | 149 | up projection and mean take about 2× what reading their inputs does |
+| Trunk FP8 matrix multiplies | 160 | 158–176 TFLOPS, about what the chip does in FP8 |
+| Sparse attention, with page selection | 140 | |
+| DeltaNet: convolution, gated norm, recurrence | 97 | about 1.5–2× their memory traffic |
+| FP8 quantization passes, PLE, routing, the rest | 120 | |
+
+By our estimate, taking every part to its own bandwidth or compute floor would leave about 800 ms, near 10,000 tok/s:
+about 1.4×, with no multiple beyond that unless the data formats change. The largest saving left would be in the experts'
+grouped multiply, which means replacing FlashInfer's kernel (the attempt above was slower).

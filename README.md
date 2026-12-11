@@ -59,6 +59,9 @@ Draft depth by batch size is what matters here: at 64 requests, 7 drafts a step 
 
 Medians of repeated requests. The first long prompt after a start can take a second or two longer.
 
+A repeated prefix is not computed again: a 27,001-token prompt took 4.0 s to its first token cold, and 0.10 s when sent
+again with a different question (26,944 tokens came from the cache).
+
 Every run is in [docs/results.md](docs/results.md).
 
 ## Accuracy
@@ -100,15 +103,15 @@ Measured on the Spark: 253 GB/s of GPU memory bandwidth; matrix multiply peaks o
 | --- | --- | --- | --- |
 | One request, no drafting | 61 tok/s | 86 (2.93 GB read per step) | memory bandwidth |
 | 64 requests, no drafting | 560 tok/s | about 900 (about 18 GB per step, nearly all experts) | memory bandwidth |
-| Prefill | 6,500–7,000 tok/s | over 14,000 (about 5.6 GFLOP a token, at the BF16 peak) | engine overhead |
+| Prefill | 6,500–7,000 tok/s | about 10,000 (every kernel at its own floor) | the kernels, and moving intermediate results |
 
 Decode runs at 60-70% of the bandwidth ceiling, and drafting lifts a single request above the no-drafting ceiling.
 With drafting, a verify pass of 13 rows reads the weights of about 67 distinct experts in every layer (119 MB); the
 expert multiply takes 561 µs against 470 µs for that read alone, so the kernels have little left to give there.
-Prefill has the largest gap: in an 8,192-token prefill matrix multiplies are about a third of GPU time; the rest is
-hyper-connection combine and norm (20%), expert gather, activation and combine (15%), sparse attention (11%) and
-DeltaNet norms, convolution and recurrence (10%). [Rewriting some of those kernels](docs/kernels.md) bought 2–8%.
-What remains is spread over many kernels, several of which already move data at close to the memory bandwidth.
+Prefill is about 1.4× from its ceiling by our estimate. The GPU is busy 99% of an 8,192-token prefill, so the engine's
+dispatch costs next to nothing; trunk matrix multiplies already run at the chip's FP8 rate, and much of the
+hyper-connection and expert time is moving intermediate results at close to memory bandwidth
+([by kernel](docs/kernels.md#where-the-time-still-goes)). [Rewriting some kernels](docs/kernels.md) bought 2–8%.
 
 ## Requirements
 
