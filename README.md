@@ -38,7 +38,9 @@ The speed-profile column was measured on the stock engine. `bench.py` readings d
 sessions; [compare engines only within one session](docs/results.md#hibana-with-the-kernel-changes-default-configuration).
 
 Over 1,500 tokens, wall clock for the whole request (default): code 110 / Chinese 92 at temperature 0, and 110–121 /
-92–93 at temperature 0.7. **Plain long answers decode slightly below 100 tok/s for a single request.**
+92–93 at temperature 0.7. **Plain long answers decode slightly below 100 tok/s for a single request** on these prompts.
+Over 36 mixed prompts (code, math, essays and 8 in Chinese, up to 384 tokens each) the average was 106 tok/s, and
+100 for the Chinese ones ([draft depth runs](docs/results.md#draft-depth-over-36-prompts)).
 
 **Concurrent requests**, default, 400 tokens each ([`tools/concurrency.py`](tools/concurrency.py)):
 
@@ -74,8 +76,9 @@ the generated tokens one by one:
 | Speed profile: NVFP4 trunk, budgeted experts | 88.46% | 0.354 |
 
 Two caveats: the reference is **not** the original BF16 Heretic model, so the experts' own 4-bit quantization error is
-outside this comparison; and it compares next-token distributions, not benchmark scores. Speculative decoding uses exact
-acceptance, so drafting changes speed only.
+outside this comparison; and it compares next-token distributions, not benchmark scores. Speculative decoding accepts a
+drafted token only when it is the verify pass's own choice. That pass rounds a little differently at different draft
+depths, so the same prompt can give slightly different text under different drafting settings.
 
 ### Speed profile
 
@@ -100,6 +103,8 @@ Measured on the Spark: 253 GB/s of GPU memory bandwidth; matrix multiply peaks o
 | Prefill | 6,500–7,000 tok/s | over 14,000 (about 5.6 GFLOP a token, at the BF16 peak) | engine overhead |
 
 Decode runs at 60-70% of the bandwidth ceiling, and drafting lifts a single request above the no-drafting ceiling.
+With drafting, a verify pass of 13 rows reads the weights of about 67 distinct experts in every layer (119 MB); the
+expert multiply takes 561 µs against 470 µs for that read alone, so the kernels have little left to give there.
 Prefill has the largest gap: in an 8,192-token prefill matrix multiplies are about a third of GPU time; the rest is
 hyper-connection combine and norm (20%), expert gather, activation and combine (15%), sparse attention (11%) and
 DeltaNet norms, convolution and recurrence (10%). [Rewriting some of those kernels](docs/kernels.md) bought 2–8%.

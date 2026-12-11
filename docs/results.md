@@ -97,6 +97,22 @@ Long prompts at once (all succeeded, no low-memory event): 16 totalling 96,709 t
 The speed profile as first served (up to 4 requests, the rest queued): 1 / 2 / 4 / 8 requests gave 133 / 172 / 218 /
 237 tok/s on the same prompts.
 
+### Draft depth over 36 prompts
+
+One request at a time, the engine built as the server builds it: the 28 prompts of the engine's test set plus 8 Chinese
+ones, up to 384 tokens each (about 13,400 tokens a run), temperature 0. The step cost is what the adaptive depth charges
+for one more drafted token (`HIBANA_SPEC_STEP_COST`).
+
+| Step cost | all, tok/s | the 28, tok/s | Chinese, tok/s | tokens per round |
+| --- | --- | --- | --- | --- |
+| **0.05** (configured) | 105.7 | 107.6 | 100.0 | 2.68 |
+| 0.08 | 105.5 | 107.9 | 98.3 | 2.58 |
+| 0.12 | 104.6 | 106.7 | 98.1 | 2.46 |
+
+No setting is better, so it stays. (On the four benchmark prompts alone 0.08 looked 4% faster; the generated text
+differs between settings, and four prompts are too few to compare.) The draft's reduced vocabulary
+(`HIBANA_DRAFT_VOCAB=98304`) leaves out 0.4% of the tokens of a Chinese answer, so it stays too.
+
 ### Draft depth by batch size (FP8 trunk, full routing)
 
 | Drafts verified a step | 7 | 4 | 3 | 2 | 0 |

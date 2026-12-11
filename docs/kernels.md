@@ -38,7 +38,8 @@ The gain is small. It is what rewriting these kernels bought, and it does not cl
 
 ## How it was checked
 
-Each check records what the stock engine computes on this Spark and compares the patched engine with it.
+Each check records what the stock engine computes on this Spark and compares the patched engine with it, both built
+exactly as `hibana serve` builds them with [`config/hibana.env`](../config/hibana.env).
 
 | Check | Result |
 | --- | --- |
