@@ -58,6 +58,10 @@ checks go through.
   against about 320 ms in FlashInfer's, and ran 14% slower than stock overall. The experts still run FlashInfer's kernels.
 - **Sharing decoded KV pages between rows** in sparse attention: 8.0 against 9.0 ms a layer, but 1.5% of its outputs
   differed by one BF16 step.
+- **A larger chunk for a request prefilling alone.** A 32,768-token prompt, patched engine in-process: 4,096-row chunks
+  6,932 tok/s, 8,192 (the engine's) 7,229, 16,384 7,252, one forward of 32,768 7,046. Left at 8,192.
+- **Other tile shapes, or reading the streams first, in the hyper-connection up projection:** same output bits, none
+  faster than the kernel as it is (0.885 ms a call alone on the GPU; reading its inputs takes about 0.68 ms).
 
 ## Where the time still goes
 
